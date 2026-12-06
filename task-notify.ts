@@ -4,8 +4,8 @@
 //   1. POST http://127.0.0.1:<port>/notify?token=<t> with a text body
 //   2. Drop a file into the session's spool dir (done*.json = {label, note})
 //
-// Plus a live "waiting on" widget (ctx.ui.setWidget) fed by the `task_track`
-// tool; webhook wakes auto-complete matching tasks.
+// Plus a live "waiting on" widget (ctx.ui.setWidget); notify_url({label}) registers a task and
+// task_track updates/inspects it; webhook wakes auto-complete matching labels.
 //
 // Core (startNotifier/formatSignal/formatFileSignal/parseWake) has zero pi
 // imports so test.ts can run it standalone; pi glue lives in the default export.
@@ -252,17 +252,23 @@ export default async function taskNotify(pi: ExtensionAPI) {
     name: "notify_url",
     label: "Notify URL",
     description:
-      "Get this session's task-notify webhook URL and spool dir. Use when you background a long-running " +
-      "command (build, tests, deploy) and want the session woken when it finishes instead of polling: " +
-      "first `task_track` it so it shows in the waiting-on widget, then append " +
-      "`; curl -s -m 5 '<webhook>' -d '<label>, exit=$?'` to the command you background, then end your turn.",
-    parameters: Type.Object({}),
-    async execute(_id, _params, _signal, _onUpdate, _ctx) {
+      "Wake this session when a backgrounded task finishes. REQUIRED before backgrounding any long-running command "+
+      "(build, tests, deploy, watching a process). Call it with the task's label: it registers the task in the "+
+      "'waiting on' widget AND returns the webhook + a ready-to-paste curl tail. Background the command with that tail "+
+      "appended (`; curl -s -m 5 '<webhook>' -d '<label>, exit=$?'`), then END your turn — do not poll; the wake message starts your next turn.",
+    parameters: Type.Object({
+      label: Type.String({ description: "Short task label, e.g. 'npm tests' — used in the widget and the wake payload" }),
+      note: Type.Optional(Type.String({ description: "Initial status note, e.g. 'building image'" })),
+    }),
+    async execute(_id, params) {
       if (!current) throw new Error("task-notify not started yet");
-      const curlExample = `curl -s -m 5 '${current.webhook}' -d 'build done, exit=$?'`;
+      const { label, note } = params;
+      tasks.set(label, { label, status: "waiting", startedAt: Date.now(), note });
+      render();
+      const curlExample = `curl -s -m 5 '${current.webhook}' -d '${label}, exit=$?'`;
       return {
         content: [
-          { type: "text", text: JSON.stringify({ webhook: current.webhook, spoolDir: current.spoolDir, curlExample }, null, 2) },
+          { type: "text", text: JSON.stringify({ tracked: label, webhook: current.webhook, spoolDir: current.spoolDir, curlExample }, null, 2) },
         ],
         details: {},
       };
@@ -273,9 +279,8 @@ export default async function taskNotify(pi: ExtensionAPI) {
     name: "task_track",
     label: "Task Tracker",
     description:
-      "Track background/external tasks in the session's 'waiting on' widget. " +
-      "add: start tracking a task you are about to background; update: change its note; " +
-      "done/failed: mark it finished yourself (only if no webhook will fire); " +
+      "Update/inspect the session's 'waiting on' widget. Normally you don't need this to start tracking — notify_url({label}) does that. " +
+      "add: track a task with no webhook; update: change its note; done/failed: mark it finished yourself (only if no webhook will fire); " +
       "list: show current state; clear: empty the tracker. Webhook wakes auto-complete matching labels.",
     parameters: Type.Object({
       action: Type.Union(

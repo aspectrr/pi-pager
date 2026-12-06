@@ -27,10 +27,9 @@ Wrong/missing token → 404. GET → 405. Each pi session gets its own port (fro
 
 ## Waiting-on widget
 
-The extension also renders a live **waiting on** widget above the editor, fed by the `task_track` tool:
+The extension also renders a live **waiting on** widget above the editor. Calling `notify_url {"label": "npm tests", "note": "unit suite"}` registers the task in the widget and returns the webhook in one step; `task_track` inspects and updates it:
 
 ```bash
-task_track {"action":"add", "label":"npm tests", "note":"unit suite"}  # widget: ⏳ npm tests  0m12s — unit suite
 task_track {"action":"update", "label":"npm tests", "note":"65%"}     # progress note
 task_track {"action":"done"|"failed", "label":"npm tests"}            # manual complete (no webhook case)
 task_track {"action":"list"|"clear"}

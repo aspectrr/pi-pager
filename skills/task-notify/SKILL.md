@@ -13,16 +13,25 @@ Any external command you expect to run longer than ~30 seconds where you would o
 
 ## Procedure
 
-1. Call the `notify_url` tool → get `webhook` and `spoolDir` for this session.
-2. Register the task so the widget shows it: `task_track {action:"add", label:"npm tests", note:"unit suite"}`.
-3. Background the task with a notify tail — the label must match step 2:
+1. Call `notify_url` with the task's label — one call registers it in the widget AND returns the webhook + curl tail:
+
+   ```
+   notify_url {"label":"npm tests", "note":"unit suite"}
+   ```
+
+2. Background the task with the returned curl tail (label must match):
 
    ```bash
    nohup bash -c 'npm test 2>&1 | tee /tmp/npm-tests.log; curl -s -m 5 "<webhook>" -d "npm tests, exit=$?"' >/dev/null 2>&1 &
    ```
 
-4. End your turn (or do unrelated work). Do not sleep or poll.
-5. When `[task-notify] <label>, exit=N` arrives, the widget auto-completes and you get the turn: read `/tmp/<label>.log` and continue.
+   Waiting on an already-running process (not one you started)? Watch it, then curl:
+
+   ```bash
+   nohup bash -c 'while pgrep -f backup.py >/dev/null; do sleep 30; done; curl -s -m 5 "<webhook>" -d "backup done, exit=0"' >/dev/null 2>&1 &
+   ```
+
+3. END YOUR TURN. Do not sleep, poll, or check on the task — the `[task-notify] <label>, exit=N` wake message starts your next turn; read the log and continue.
 
 Update a running task's progress with `task_track {action:"update", label:..., note:"65%"}`. If a task finished without a webhook (session restarted, curl failed), mark it yourself: `task_track {action:"done"|"failed", label:...}`.
 
