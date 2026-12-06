@@ -4,14 +4,16 @@
 //   1. POST http://127.0.0.1:<port>/notify?token=<t> with a text body
 //   2. Drop a file into the session's spool dir (done*.json = {label, note})
 //
-// The `notify_url` tool hands the agent the exact webhook URL and spool dir.
-// Core (startNotifier/formatSignal) has zero pi imports so test.ts can run it
-// standalone; pi glue lives in the default export.
+// Plus a live "waiting on" widget (ctx.ui.setWidget) fed by the `task_track`
+// tool; webhook wakes auto-complete matching tasks.
+//
+// Core (startNotifier/formatSignal/formatFileSignal/parseWake) has zero pi
+// imports so test.ts can run it standalone; pi glue lives in the default export.
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createServer, type IncomingMessage, type RequestListener, type Server } from "node:http";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createServer, type RequestListener, type Server } from "node:http";
 import { randomBytes } from "node:crypto";
-import { watch, type FSWatcher } from "node:fs";
+import { watch } from "node:fs";
 import { mkdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -21,6 +23,17 @@ const BODY_CAP = 2048;
 const BASE_PORT = 7799;
 const PORT_TRIES = 50;
 const STATE_ROOT = join(homedir(), ".local", "state", "pi-notify");
+const WIDGET_ID = "task-notify";
+const DONE_TTL_MS = 60_000; // finished entries linger in the widget for a minute
+
+type TaskStatus = "waiting" | "done" | "failed";
+
+interface TrackedTask {
+  label: string;
+  status: TaskStatus;
+  startedAt: number;
+  note?: string;
+}
 
 export interface Notifier {
   /** Full webhook URL including the session token. */
@@ -44,6 +57,22 @@ export function formatFileSignal(raw: string, filename?: string): string {
   const body = raw.trim();
   if (body) return `${PREFIX} ${body.slice(0, BODY_CAP)}`;
   return `${PREFIX} ${filename ?? "task done"}`;
+}
+
+/** Pull "<label>, exit=N" out of a "[task-notify] ..." wake message. */
+export function parseWake(prompt: string): { label: string; exit: number } | null {
+  const m = /^\[task-notify\]\s*(.+)/.exec(prompt);
+  if (!m) return null;
+  const body = m[1].trim();
+  const ex = /exit[=\s]+(\d+)/.exec(body);
+  const label = body.split(/[,:]/)[0].trim();
+  if (!label) return null;
+  return { label, exit: ex ? Number.parseInt(ex[1], 10) : 0 };
+}
+
+export function fmtDuration(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -149,6 +178,75 @@ export async function startNotifier(
 export default async function taskNotify(pi: ExtensionAPI) {
   const { Type } = await import("@sinclair/typebox"); // aliased to pi's bundled typebox
   let current: Notifier | null = null;
+  let ui: ExtensionContext["ui"] | null = null;
+  let tick: ReturnType<typeof setInterval> | null = null;
+  const tasks = new Map<string, TrackedTask>();
+
+  const render = () => {
+    try {
+      if (!ui) return;
+      if (tasks.size === 0) {
+        ui.setWidget(WIDGET_ID, undefined);
+        return;
+      }
+      const lines: string[] = [];
+      const all = [...tasks.values()];
+      const waiting = all.filter((t) => t.status === "waiting");
+      const finished = all.filter((t) => t.status !== "waiting");
+      if (waiting.length > 0) {
+        lines.push(`⏳ waiting on ${waiting.length}`);
+        for (const t of waiting) {
+          lines.push(`  ⏳ ${t.label}  ${fmtDuration(Date.now() - t.startedAt)}${t.note ? ` — ${t.note}` : ""}`);
+        }
+      }
+      for (const t of finished) {
+        const mark = t.status === "done" ? "✓" : "✗";
+        lines.push(`${mark} ${t.label} (${t.note ?? t.status})`);
+      }
+      ui.setWidget(WIDGET_ID, lines.slice(0, 9));
+    } catch {
+      // ui gone (session shutting down); next render is guarded the same way
+    }
+  };
+
+  const expireLater = (key: string) => {
+    setTimeout(() => {
+      if (tasks.get(key)?.status !== "waiting") {
+        tasks.delete(key);
+        render();
+      }
+    }, DONE_TTL_MS);
+  };
+
+  /** Mark a task done/failed by label (exact key, else fuzzy contains match). */
+  const complete = (label: string, exit: number, note?: string) => {
+    const key = tasks.has(label)
+      ? label
+      : [...tasks.keys()].find((k) => label.includes(k) || k.includes(label));
+    const status: TaskStatus = exit === 0 ? "done" : "failed";
+    if (key) {
+      const t = tasks.get(key)!;
+      tasks.set(key, { ...t, status, note: note ?? `exit=${exit}` });
+      expireLater(key);
+    } else {
+      // untracked task still finished — flash it in the widget
+      tasks.set(label, { label, status, startedAt: Date.now(), note: note ?? `exit=${exit}` });
+      expireLater(label);
+    }
+    render();
+  };
+
+  const listText = () => {
+    const all = [...tasks.values()];
+    if (all.length === 0) return "tracker empty";
+    return all
+      .map((t) =>
+        t.status === "waiting"
+          ? `⏳ ${t.label} ${fmtDuration(Date.now() - t.startedAt)}${t.note ? ` — ${t.note}` : ""}`
+          : `${t.status === "done" ? "✓" : "✗"} ${t.label} (${t.note ?? t.status})`,
+      )
+      .join("\n");
+  };
 
   pi.registerTool({
     name: "notify_url",
@@ -156,7 +254,8 @@ export default async function taskNotify(pi: ExtensionAPI) {
     description:
       "Get this session's task-notify webhook URL and spool dir. Use when you background a long-running " +
       "command (build, tests, deploy) and want the session woken when it finishes instead of polling: " +
-      "append `; curl -s -m 5 '<webhook>' -d '<label>, exit=$?'` to the command you background, then end your turn.",
+      "first `task_track` it so it shows in the waiting-on widget, then append " +
+      "`; curl -s -m 5 '<webhook>' -d '<label>, exit=$?'` to the command you background, then end your turn.",
     parameters: Type.Object({}),
     async execute(_id, _params, _signal, _onUpdate, _ctx) {
       if (!current) throw new Error("task-notify not started yet");
@@ -170,8 +269,61 @@ export default async function taskNotify(pi: ExtensionAPI) {
     },
   });
 
+  pi.registerTool({
+    name: "task_track",
+    label: "Task Tracker",
+    description:
+      "Track background/external tasks in the session's 'waiting on' widget. " +
+      "add: start tracking a task you are about to background; update: change its note; " +
+      "done/failed: mark it finished yourself (only if no webhook will fire); " +
+      "list: show current state; clear: empty the tracker. Webhook wakes auto-complete matching labels.",
+    parameters: Type.Object({
+      action: Type.Union(
+        [Type.Literal("add"), Type.Literal("update"), Type.Literal("done"), Type.Literal("failed"), Type.Literal("list"), Type.Literal("clear")],
+        { description: "What to do" },
+      ),
+      label: Type.Optional(Type.String({ description: "Task label, e.g. 'npm tests'" })),
+      note: Type.Optional(Type.String({ description: "Status note, e.g. 'building image'" })),
+    }),
+    async execute(_id, params) {
+      const { action, label, note } = params;
+      if (action === "list") return { content: [{ type: "text", text: listText() }], details: {} };
+      if (action === "clear") {
+        tasks.clear();
+        render();
+        return { content: [{ type: "text", text: "tracker cleared" }], details: {} };
+      }
+      if (!label) throw new Error(`action '${action}' requires a label`);
+      if (action === "add") {
+        tasks.set(label, { label, status: "waiting", startedAt: Date.now(), note });
+        render();
+        return { content: [{ type: "text", text: `tracking '${label}'` }], details: {} };
+      }
+      if (action === "update") {
+        const t = tasks.get(label);
+        if (!t) throw new Error(`no tracked task '${label}' — use action 'add' first`);
+        tasks.set(label, { ...t, note: note ?? t.note });
+        render();
+        return { content: [{ type: "text", text: `updated '${label}'` }], details: {} };
+      }
+      complete(label, action === "done" ? 0 : 1, note);
+      return { content: [{ type: "text", text: `${action}: ${label}` }], details: {} };
+    },
+  });
+
+  pi.on("before_agent_start", async (event) => {
+    // Auto-complete tracked tasks when a wake message starts a turn.
+    const wake = parseWake(event.prompt ?? "");
+    if (wake) complete(wake.label, wake.exit);
+  });
+
   pi.on("session_start", async (_event, ctx) => {
     await current?.close();
+    if (tick) clearInterval(tick);
+    if (ctx.hasUI) {
+      ui = ctx.ui;
+      tick = setInterval(render, 1000);
+    }
     const sessionFile = ctx.sessionManager.getSessionFile();
     const label = (sessionFile ? basename(sessionFile).replace(/\.[^.]+$/, "") : "ephemeral")
       .replace(/[^A-Za-z0-9_-]/g, "")
@@ -183,11 +335,15 @@ export default async function taskNotify(pi: ExtensionAPI) {
         // session already going down; the task's log file has the results
       }
     });
+    render();
   });
 
   pi.on("session_shutdown", async () => {
+    if (tick) clearInterval(tick);
+    tick = null;
+    ui = null;
+    tasks.clear();
     await current?.close();
     current = null;
   });
 }
-

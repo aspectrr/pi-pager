@@ -25,6 +25,19 @@ nohup bash -c 'npm test 2>&1 | tee /tmp/tests.log; curl -s -m 5 "<webhook>" -d "
 
 Wrong/missing token → 404. GET → 405. Each pi session gets its own port (from 7799 up) and token; a signal wakes only its own session.
 
+## Waiting-on widget
+
+The extension also renders a live **waiting on** widget above the editor, fed by the `task_track` tool:
+
+```bash
+task_track {"action":"add", "label":"npm tests", "note":"unit suite"}  # widget: ⏳ npm tests  0m12s — unit suite
+task_track {"action":"update", "label":"npm tests", "note":"65%"}     # progress note
+task_track {"action":"done"|"failed", "label":"npm tests"}            # manual complete (no webhook case)
+task_track {"action":"list"|"clear"}
+```
+
+When a `[task-notify] <label>, exit=N` wake arrives, the matching task auto-completes (✓/✗; unmatched wakes still flash) and the entry clears after a minute. Ticks every second while tasks are pending.
+
 ## State & cleanup
 
 - Runtime state: `~/.local/state/pi-notify/<session>-<pid>/` (token + spool dir), deleted on clean session shutdown. A killed (`kill -9`) pi may leave a small empty dir behind — safe to delete.

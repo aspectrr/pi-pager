@@ -3,7 +3,7 @@ import { strict as assert } from "node:assert";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { formatFileSignal, startNotifier } from "./task-notify.ts";
+import { formatFileSignal, fmtDuration, parseWake, startNotifier } from "./task-notify.ts";
 
 const got: string[] = [];
 const wait = async (ms = 3000) => {
@@ -44,6 +44,14 @@ assert.deepEqual([...got].sort(), ["[task-notify] build: exit 0", "[task-notify]
 assert.equal(formatFileSignal('{"label":"a"}', "x.json"), "[task-notify] a");
 assert.equal(formatFileSignal("not json{", "x.json"), "[task-notify] x.json");
 assert.equal(formatFileSignal("  hi  "), "[task-notify] hi");
+
+// parseWake + fmtDuration
+assert.deepEqual(parseWake("[task-notify] tests, exit=0"), { label: "tests", exit: 0 });
+assert.deepEqual(parseWake("[task-notify] build: exit 2"), { label: "build", exit: 2 });
+assert.deepEqual(parseWake("[task-notify] deploy done"), { label: "deploy done", exit: 0 });
+assert.equal(parseWake("[task-notify]"), null);
+assert.equal(parseWake("hello world"), null);
+assert.equal(fmtDuration(125_000), "2m05s");
 
 await notifier.close();
 console.log("all task-notify checks passed");
