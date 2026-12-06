@@ -25,6 +25,8 @@ const PORT_TRIES = 50;
 const STATE_ROOT = join(homedir(), ".local", "state", "pi-notify");
 const WIDGET_ID = "task-notify";
 const DONE_TTL_MS = 60_000; // finished entries linger in the widget for a minute
+const TICK_MS = 120; // spinner cadence
+const SPIN_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 type TaskStatus = "waiting" | "done" | "failed";
 
@@ -93,9 +95,16 @@ function listenOnce(server: Server, port: number): Promise<void> {
   });
 }
 
+export interface NotifierHandlers {
+  /** A completion signal — injected as a "[task-notify] ..." user message. */
+  wake(text: string): void;
+  /** A progress signal — updates the widget note only, never wakes the agent. */
+  progress(label: string, note: string): void;
+}
+
 export async function startNotifier(
   sessionLabel: string,
-  notify: (text: string) => void,
+  handlers: NotifierHandlers,
 ): Promise<Notifier> {
   const token = randomBytes(8).toString("hex");
   const dir = join(STATE_ROOT, `${sessionLabel}-${process.pid}`);
@@ -117,7 +126,18 @@ export async function startNotifier(
       }
     }
     await unlink(file).catch(() => {});
-    notify(formatFileSignal(raw, filename));
+    if (filename.startsWith("progress")) {
+      // progress*.json = {label, note} — widget-only update, no wake
+      try {
+        const { label, note } = JSON.parse(raw.trim() || "{}") as { label?: string; note?: string };
+        if (label) {
+          handlers.progress(label, note ?? "");
+          return;
+        }
+      } catch {}
+      return; // unparseable progress file — ignore, never wake on it
+    }
+    handlers.wake(formatFileSignal(raw, filename));
   };
   const watcher = watch(spoolDir, (_event, filename) => {
     if (filename && !filename.startsWith(".")) void drain(filename);
@@ -127,7 +147,7 @@ export async function startNotifier(
 
   const handler: RequestListener = (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
-    if (url.pathname !== "/notify") {
+    if (url.pathname !== "/notify" && url.pathname !== "/progress") {
       res.writeHead(404).end();
       return;
     }
@@ -135,7 +155,8 @@ export async function startNotifier(
       res.writeHead(404).end();
       return;
     }
-    if (req.method !== "POST") {
+    const isProgress = url.pathname === "/progress";
+    if (!isProgress && req.method !== "POST") {
       res.writeHead(405, { Allow: "POST" }).end();
       return;
     }
@@ -144,12 +165,24 @@ export async function startNotifier(
       if (body.length < BODY_CAP) body += chunk.toString("utf8");
     });
     req.on("end", () => {
+      if (isProgress) {
+        // POST body or ?note= — widget-only note update, never wakes the agent
+        const label = (url.searchParams.get("label") ?? "").trim();
+        if (!label) {
+          res.writeHead(400, { "Content-Type": "text/plain" }).end("missing label param");
+          return;
+        }
+        const note = (body.trim() || url.searchParams.get("note") || "").slice(0, BODY_CAP);
+        handlers.progress(label, note);
+        res.writeHead(200, { "Content-Type": "text/plain" }).end("ok");
+        return;
+      }
       const text = body.trim();
       if (!text) {
         res.writeHead(400, { "Content-Type": "text/plain" }).end("empty body");
         return;
       }
-      notify(`${PREFIX} ${text.slice(0, BODY_CAP)}`);
+      handlers.wake(`${PREFIX} ${text.slice(0, BODY_CAP)}`);
       res.writeHead(200, { "Content-Type": "text/plain" }).end("ok");
     });
   };
@@ -182,21 +215,27 @@ export default async function taskNotify(pi: ExtensionAPI) {
   let tick: ReturnType<typeof setInterval> | null = null;
   const tasks = new Map<string, TrackedTask>();
 
+  let widgetShown = false;
+  let frame = 0;
   const render = () => {
     try {
       if (!ui) return;
       if (tasks.size === 0) {
-        ui.setWidget(WIDGET_ID, undefined);
+        if (widgetShown) {
+          ui.setWidget(WIDGET_ID, undefined);
+          widgetShown = false;
+        }
         return;
       }
+      const spin = SPIN_FRAMES[frame % SPIN_FRAMES.length];
       const lines: string[] = [];
       const all = [...tasks.values()];
       const waiting = all.filter((t) => t.status === "waiting");
       const finished = all.filter((t) => t.status !== "waiting");
       if (waiting.length > 0) {
-        lines.push(`⏳ waiting on ${waiting.length}`);
+        lines.push(`${spin} waiting on ${waiting.length}`);
         for (const t of waiting) {
-          lines.push(`  ⏳ ${t.label}  ${fmtDuration(Date.now() - t.startedAt)}${t.note ? ` — ${t.note}` : ""}`);
+          lines.push(`  ${spin} ${t.label}  ${fmtDuration(Date.now() - t.startedAt)}${t.note ? ` — ${t.note}` : ""}`);
         }
       }
       for (const t of finished) {
@@ -204,9 +243,21 @@ export default async function taskNotify(pi: ExtensionAPI) {
         lines.push(`${mark} ${t.label} (${t.note ?? t.status})`);
       }
       ui.setWidget(WIDGET_ID, lines.slice(0, 9));
+      widgetShown = true;
     } catch {
       // ui gone (session shutting down); next render is guarded the same way
     }
+  };
+
+  /** Update a task's note from a /progress or progress-file signal (never wakes). */
+  const applyProgress = (label: string, note: string) => {
+    const existing = tasks.get(label);
+    if (existing && existing.status === "waiting") {
+      tasks.set(label, { ...existing, note });
+    } else {
+      tasks.set(label, { label, status: "waiting", startedAt: existing?.startedAt ?? Date.now(), note });
+    }
+    render();
   };
 
   const expireLater = (key: string) => {
@@ -266,9 +317,11 @@ export default async function taskNotify(pi: ExtensionAPI) {
       tasks.set(label, { label, status: "waiting", startedAt: Date.now(), note });
       render();
       const curlExample = `curl -s -m 5 '${current.webhook}' -d '${label}, exit=$?'`;
+      const progressUrl = current.webhook.replace("/notify?", "/progress?");
+      const progressExample = `curl -s '${progressUrl}&label=${encodeURIComponent(label)}' -d '3/7 done'`;
       return {
         content: [
-          { type: "text", text: JSON.stringify({ tracked: label, webhook: current.webhook, spoolDir: current.spoolDir, curlExample }, null, 2) },
+          { type: "text", text: JSON.stringify({ tracked: label, webhook: current.webhook, progressUrl, spoolDir: current.spoolDir, curlExample, progressExample, progressHint: "your running task can POST live updates to progressUrl (body = status note); it updates the widget without waking the agent" }, null, 2) },
         ],
         details: {},
       };
@@ -327,18 +380,24 @@ export default async function taskNotify(pi: ExtensionAPI) {
     if (tick) clearInterval(tick);
     if (ctx.hasUI) {
       ui = ctx.ui;
-      tick = setInterval(render, 1000);
+      tick = setInterval(() => {
+        frame++;
+        render();
+      }, TICK_MS);
     }
     const sessionFile = ctx.sessionManager.getSessionFile();
     const label = (sessionFile ? basename(sessionFile).replace(/\.[^.]+$/, "") : "ephemeral")
       .replace(/[^A-Za-z0-9_-]/g, "")
       .slice(0, 64);
-    current = await startNotifier(label, (text) => {
-      try {
-        void pi.sendUserMessage(text);
-      } catch {
-        // session already going down; the task's log file has the results
-      }
+    current = await startNotifier(label, {
+      wake: (text) => {
+        try {
+          void pi.sendUserMessage(text);
+        } catch {
+          // session already going down; the task's log file has the results
+        }
+      },
+      progress: applyProgress,
     });
     render();
   });

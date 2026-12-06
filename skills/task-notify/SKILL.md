@@ -25,12 +25,15 @@ Any external command you expect to run longer than ~30 seconds where you would o
    nohup bash -c 'npm test 2>&1 | tee /tmp/npm-tests.log; curl -s -m 5 "<webhook>" -d "npm tests, exit=$?"' >/dev/null 2>&1 &
    ```
 
-   Waiting on an already-running process (not one you started)? Watch it, then curl:
-
    ```bash
    nohup bash -c 'while pgrep -f backup.py >/dev/null; do sleep 30; done; curl -s -m 5 "<webhook>" -d "backup done, exit=0"' >/dev/null 2>&1 &
    ```
 
+   Live progress while it runs (updates the widget, does NOT wake the agent):
+
+   ```bash
+   curl -s "<progressUrl>&label=npm%20tests" -d '12/17 checks passed'
+   ```
 3. END YOUR TURN. Do not sleep, poll, or check on the task — the `[task-notify] <label>, exit=N` wake message starts your next turn; read the log and continue.
 
 Update a running task's progress with `task_track {action:"update", label:..., note:"65%"}`. If a task finished without a webhook (session restarted, curl failed), mark it yourself: `task_track {action:"done"|"failed", label:...}`.

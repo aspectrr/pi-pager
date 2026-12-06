@@ -35,7 +35,13 @@ task_track {"action":"done"|"failed", "label":"npm tests"}            # manual c
 task_track {"action":"list"|"clear"}
 ```
 
-When a `[task-notify] <label>, exit=N` wake arrives, the matching task auto-completes (✓/✗; unmatched wakes still flash) and the entry clears after a minute. Ticks every second while tasks are pending.
+While a task runs, the label spins (braille loader, 120 ms) with its elapsed time and latest note. The running task can push live progress — updates the widget only, never wakes the agent:
+
+```bash
+curl -s "http://127.0.0.1:<port>/progress?token=<t>&label=npm%20tests" -d '12/17 checks passed'
+```
+
+When a `[task-notify] <label>, exit=N` wake arrives, the matching task auto-completes (✓/✗; unmatched wakes still flash) and the entry clears after a minute.
 
 ## State & cleanup
 

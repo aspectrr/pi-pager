@@ -10,10 +10,12 @@ const wait = async (ms = 3000) => {
   for (let t = 0; t < ms && got.length < 2; t += 50) await new Promise((r) => setTimeout(r, 50));
 };
 
-const tmp = await mkdtemp(join(tmpdir(), "pi-task-notify-test-"));
-// Redirect STATE_ROOT? It's module-constant; the test uses the real root but its own
-// unique label, and close() removes it. Acceptable for a local smoke test.
-const notifier = await startNotifier(`test-${process.pid}`, (text) => got.push(text));
+const progress: [string, string][] = [];
+const notifier = await startNotifier(`test-${process.pid}`, {
+  wake: (text) => got.push(text),
+  progress: (label, note) => progress.push([label, note]),
+});
+const base = notifier.webhook.split("/notify")[0];
 
 // webhook: good token
 const res = await fetch(notifier.webhook, { method: "POST", body: "smoke test" });
@@ -39,6 +41,27 @@ await wait(5000);
 assert.ok(got.includes("[task-notify] build: exit 0"), `json spool missing, got: ${JSON.stringify(got)}`);
 assert.ok(got.includes("[task-notify] finished.txt"), `filename spool missing, got: ${JSON.stringify(got)}`);
 assert.deepEqual([...got].sort(), ["[task-notify] build: exit 0", "[task-notify] finished.txt"]); // consumed, order irrelevant
+
+// progress endpoint: POST body → progress handler, NO wake
+progress.length = 0;
+got.length = 0;
+const pres = await fetch(`${base}/progress?token=${notifier.webhook.match(/token=(\w+)/)![1]}&label=pr%20checks`, { method: "POST", body: "3/7 done" });
+assert.equal(pres.status, 200);
+const presGet = await fetch(`${base}/progress?token=${notifier.webhook.match(/token=(\w+)/)![1]}&label=files&note=34%2F100`);
+assert.equal(presGet.status, 200);
+const presNoLabel = await fetch(`${base}/progress?token=${notifier.webhook.match(/token=(\w+)/)![1]}`, { method: "POST", body: "x" });
+assert.equal(presNoLabel.status, 400);
+const presBad = await fetch(`${base}/progress?token=wrong&label=a`, { method: "POST", body: "x" });
+assert.equal(presBad.status, 404);
+await wait(1500);
+assert.deepEqual(progress, [["pr checks", "3/7 done"], ["files", "34/100"]]);
+assert.deepEqual(got, [], "progress must never wake the agent");
+
+// spool: progress*.json → progress handler, NO wake
+await writeFile(join(notifier.spoolDir, "progress-1.json"), JSON.stringify({ label: "files", note: "50/100" }));
+await wait(1500);
+assert.ok(progress.some(([l, n]) => l === "files" && n === "50/100"), "spool progress missing");
+assert.deepEqual(got, [], "spool progress must never wake the agent");
 
 // formatFileSignal edge cases
 assert.equal(formatFileSignal('{"label":"a"}', "x.json"), "[task-notify] a");
