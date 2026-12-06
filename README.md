@@ -45,8 +45,9 @@ When a `[task-notify] <label>, exit=N` wake arrives, the matching task auto-comp
 
 ## State & cleanup
 
-- Runtime state: `~/.local/state/pi-notify/<session>-<pid>/` (token + spool dir), deleted on clean session shutdown. A killed (`kill -9`) pi may leave a small empty dir behind — safe to delete.
-- Note: several sessions share `~/.local/state/pi-notify`; each subdir is namespaced by pid.
+- Durable per-session state: `~/.local/state/pi-notify/<session>/` — `token`, `port`, and `tasks.json`. It survives `/reload` and pi restarts: on restart the extension re-binds the saved port first and restores the saved token, so **already-running watchers keep working**, and waiting tasks reappear in the widget. `tasks.json` is removed when the tracker empties.
+- Per-process spool: `<session>/runtime-<pid>/spool/`, removed on clean shutdown. A killed (`kill -9`) pi may leave a small `runtime-*` dir — safe to delete.
+- Multiple sessions: each session label gets its own durable dir, port, and token; a signal wakes only its own session.
 
 ## Verify
 

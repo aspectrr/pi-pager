@@ -43,6 +43,8 @@ export interface Notifier {
   webhook: string;
   /** Drop a file here to signal completion without HTTP. */
   spoolDir: string;
+  /** Durable per-session dir (token/port/tasks.json) — survives /reload and restart. */
+  durableDir: string;
   close(): Promise<void>;
 }
 
@@ -126,11 +128,21 @@ export async function startNotifier(
   sessionLabel: string,
   handlers: NotifierHandlers,
 ): Promise<Notifier> {
-  const token = randomBytes(8).toString("hex");
-  const dir = join(STATE_ROOT, `${sessionLabel}-${process.pid}`);
+  // Durable dir survives /reload and restart: same token + preferred port, so an
+  // already-running watcher's curl lands on the NEW extension instance.
+  const durableDir = join(STATE_ROOT, sessionLabel);
+  const dir = join(durableDir, `runtime-${process.pid}`);
   const spoolDir = join(dir, "spool");
   await mkdir(spoolDir, { recursive: true });
-  await writeFile(join(dir, "token"), token);
+  const tokenFile = join(durableDir, "token");
+  let token = "";
+  try {
+    token = (await readFile(tokenFile, "utf8")).trim();
+  } catch {}
+  if (!token) {
+    token = randomBytes(8).toString("hex");
+    await writeFile(tokenFile, token);
+  }
 
   const drain = async (filename: string) => {
     const file = join(spoolDir, filename);
@@ -207,8 +219,15 @@ export async function startNotifier(
     });
   };
   const server = createServer(handler);
+  const portFile = join(durableDir, "port");
+  let savedPort = 0;
+  try {
+    savedPort = Number.parseInt((await readFile(portFile, "utf8")).trim(), 10) || 0;
+  } catch {}
+  const candidates = [...new Set([savedPort, ...Array.from({ length: PORT_TRIES }, (_, i) => BASE_PORT + i)])]
+    .filter((p) => p > 0);
   let port = 0;
-  for (let p = BASE_PORT; p < BASE_PORT + PORT_TRIES; p++) {
+  for (const p of candidates) {
     try {
       await listenOnce(server, p);
       port = p;
@@ -217,15 +236,16 @@ export async function startNotifier(
       if ((err as NodeJS.ErrnoException).code !== "EADDRINUSE") throw err;
     }
   }
-  if (!port) throw new Error(`pi-task-notify: no free port in ${BASE_PORT}..${BASE_PORT + PORT_TRIES - 1}`);
+  if (!port) throw new Error(`pi-task-notify: no free port near ${BASE_PORT}`);
+  await writeFile(portFile, String(port));
 
   const close = async () => {
     watcher.close();
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true }); // runtime only — durable (token/port/tasks) persists for restart
   };
 
-  return { webhook: `http://127.0.0.1:${port}/notify?token=${token}`, spoolDir, close };
+  return { webhook: `http://127.0.0.1:${port}/notify?token=${token}`, spoolDir, durableDir, close };
 }
 
 export default async function taskNotify(pi: ExtensionAPI) {
@@ -269,7 +289,15 @@ export default async function taskNotify(pi: ExtensionAPI) {
     }
   };
 
-  /** Update a task's note from a /progress or progress-file signal (never wakes). */
+  /** Persist tracker to the durable dir so /reload and restart restore waiting tasks. */
+  const persist = () => {
+    if (!current) return;
+    const file = join(current.durableDir, "tasks.json");
+    const all = [...tasks.values()];
+    if (all.length === 0) rm(file, { force: true }).catch(() => {});
+    else writeFile(file, JSON.stringify(all, null, 2)).catch(() => {});
+  };
+
   const applyProgress = (label: string, note: string) => {
     const existing = tasks.get(label);
     if (existing && existing.status === "waiting") {
@@ -278,6 +306,7 @@ export default async function taskNotify(pi: ExtensionAPI) {
       tasks.set(label, { label, status: "waiting", startedAt: existing?.startedAt ?? Date.now(), note });
     }
     render();
+    persist();
   };
 
   const expireLater = (key: string) => {
@@ -305,6 +334,7 @@ export default async function taskNotify(pi: ExtensionAPI) {
       expireLater(label);
     }
     render();
+    persist();
   };
 
   const listText = () => {
@@ -336,7 +366,9 @@ export default async function taskNotify(pi: ExtensionAPI) {
       const { label, note } = params;
       tasks.set(label, { label, status: "waiting", startedAt: Date.now(), note });
       render();
-      const curlExample = `curl -s -m 5 '${current.webhook}' -d '${label}, exit=$?'`;
+      persist();
+      // --retry bridges brief pi restarts: the watcher's curl keeps trying while pi comes back
+      const curlExample = `curl -s -m 5 --retry 5 --retry-delay 30 --retry-all-errors '${current.webhook}' -d '${label}, exit=$?'`;
       const progressUrl = current.webhook.replace("/notify?", "/progress?");
       const progressExample = `curl -s '${progressUrl}&label=${encodeURIComponent(label)}' -d '3/7 done'`;
       return {
@@ -369,12 +401,14 @@ export default async function taskNotify(pi: ExtensionAPI) {
       if (action === "clear") {
         tasks.clear();
         render();
+        persist();
         return { content: [{ type: "text", text: "tracker cleared" }], details: {} };
       }
       if (!label) throw new Error(`action '${action}' requires a label`);
       if (action === "add") {
         tasks.set(label, { label, status: "waiting", startedAt: Date.now(), note });
         render();
+        persist();
         return { content: [{ type: "text", text: `tracking '${label}'` }], details: {} };
       }
       if (action === "update") {
@@ -382,6 +416,7 @@ export default async function taskNotify(pi: ExtensionAPI) {
         if (!t) throw new Error(`no tracked task '${label}' — use action 'add' first`);
         tasks.set(label, { ...t, note: note ?? t.note });
         render();
+        persist();
         return { content: [{ type: "text", text: `updated '${label}'` }], details: {} };
       }
       complete(label, action === "done" ? 0 : 1, note);
@@ -413,7 +448,7 @@ export default async function taskNotify(pi: ExtensionAPI) {
       }, TICK_MS);
     }
     const sessionFile = ctx.sessionManager.getSessionFile();
-    const label = (sessionFile ? basename(sessionFile).replace(/\.[^.]+$/, "") : "ephemeral")
+    const label = ((sessionFile ? basename(sessionFile).replace(/\.[^.]+$/, "") : `ephemeral-${process.pid}`))
       .replace(/[^A-Za-z0-9_-]/g, "")
       .slice(0, 64);
     current = await startNotifier(label, {
@@ -426,6 +461,11 @@ export default async function taskNotify(pi: ExtensionAPI) {
       },
       progress: applyProgress,
     });
+    // Restore tasks tracked before a /reload or restart (watchers may still be running).
+    try {
+      const saved = JSON.parse(await readFile(join(current.durableDir, "tasks.json"), "utf8")) as TrackedTask[];
+      for (const t of saved) if (t.status === "waiting") tasks.set(t.label, t);
+    } catch {}
     render();
   });
 

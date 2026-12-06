@@ -1,6 +1,6 @@
 // Standalone check: bun run test.ts (no pi, no typebox needed — core only).
 import { strict as assert } from "node:assert";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { formatFileSignal, fmtDuration, parseWake, shouldBlockPoll, startNotifier } from "./task-notify.ts";
@@ -84,4 +84,10 @@ assert.equal(shouldBlockPoll("nohup bash -c 'while pgrep x; do sleep 60; done; c
 assert.match(String(shouldBlockPoll("sleep 30 && echo hi", ["a"])), /wake armed/); // && isn't backgrounding
 assert.equal(shouldBlockPoll("TASKNOTIFY_ALLOW=1 sleep 30", ["a"]), null); // escape hatch
 await notifier.close();
+
+// restart resilience: same label → same token + same preferred port → same webhook
+const reborn = await startNotifier(`test-${process.pid}`, { wake: () => {}, progress: () => {} });
+assert.equal(reborn.webhook, notifier.webhook, "webhook must survive restart (watchers keep working)");
+await reborn.close();
+await rm("/Users/collinpfeifer/.local/state/pi-notify/test-" + process.pid, { recursive: true, force: true }); // clean durable dir
 console.log("all task-notify checks passed");

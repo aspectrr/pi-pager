@@ -22,11 +22,12 @@ Any external command you expect to run longer than ~30 seconds where you would o
 2. Background the task with the returned curl tail (label must match):
 
    ```bash
-   nohup bash -c 'npm test 2>&1 | tee /tmp/npm-tests.log; curl -s -m 5 "<webhook>" -d "npm tests, exit=$?"' >/dev/null 2>&1 &
+   nohup bash -c 'npm test 2>&1 | tee /tmp/npm-tests.log; curl -s -m 5 --retry 5 --retry-delay 30 --retry-all-errors "<webhook>" -d "npm tests, exit=$?"' >/dev/null 2>&1 &
+   ```
    ```
 
    ```bash
-   nohup bash -c 'while pgrep -f backup.py >/dev/null; do sleep 30; done; curl -s -m 5 "<webhook>" -d "backup done, exit=0"' >/dev/null 2>&1 &
+   nohup bash -c 'while pgrep -f backup.py >/dev/null; do sleep 30; done; curl -s -m 5 --retry 5 --retry-delay 30 --retry-all-errors "<webhook>" -d "backup done, exit=0"' >/dev/null 2>&1 &
    ```
 
    Live progress while it runs (updates the widget, does NOT wake the agent):
@@ -35,6 +36,8 @@ Any external command you expect to run longer than ~30 seconds where you would o
    curl -s "<progressUrl>&label=npm%20tests" -d '12/17 checks passed'
    ```
 3. END YOUR TURN. Do not sleep, poll, or check on the task — the `[task-notify] <label>, exit=N` wake message starts your next turn; read the log and continue.
+
+Tracking survives `/reload` and pi restarts: the widget restores waiting tasks and the webhook keeps the same port+token, so already-running watchers keep working. The `--retry` flags bridge brief restart windows.
 
 Update a running task's progress with `task_track {action:"update", label:..., note:"65%"}`. If a task finished without a webhook (session restarted, curl failed), mark it yourself: `task_track {action:"done"|"failed", label:...}`.
 
