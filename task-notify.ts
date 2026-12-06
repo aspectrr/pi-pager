@@ -10,6 +10,7 @@
 // Core (startNotifier/formatSignal/formatFileSignal/parseWake) has zero pi
 // imports so test.ts can run it standalone; pi glue lives in the default export.
 
+import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createServer, type RequestListener, type Server } from "node:http";
 import { randomBytes } from "node:crypto";
@@ -75,6 +76,25 @@ export function parseWake(prompt: string): { label: string; exit: number } | nul
 export function fmtDuration(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
   return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+}
+
+/**
+ * Block foreground sleep-poll commands while a wake is armed (agent-side discipline the model lacks).
+ * Returns the block reason, or null to allow.
+ */
+export function shouldBlockPoll(cmd: string, waitingLabels: string[]): string | null {
+  if (waitingLabels.length === 0) return null;
+  if (!/\bsleep\s+\d+/.test(cmd)) return null;
+  if (cmd.includes("TASKNOTIFY_ALLOW")) return null; // escape hatch
+  // Backgrounding a watcher (nohup / trailing &) is the CORRECT pattern — allow it.
+  // Strip && and fd-redirects so `2>&1` / `&& echo` don't read as backgrounding.
+  const bare = cmd.replace(/&&/g, " ").replace(/\d*>&\S*/g, " ");
+  if (/nohup/.test(cmd) || /(^|\s)&(\s|$)/.test(bare)) return null;
+  return (
+    `task-notify: wake armed for ${waitingLabels.map((l) => `'${l}'`).join(", ")} — polling is what task-notify replaces. ` +
+    "Do NOT sleep/check; END YOUR TURN now, the wake message will start your next turn. " +
+    "(If this sleep is genuinely unrelated to tracked tasks, prefix the command with TASKNOTIFY_ALLOW=1.)"
+  );
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -375,6 +395,13 @@ export default async function taskNotify(pi: ExtensionAPI) {
     if (wake) complete(wake.label, wake.exit);
   });
 
+  // Discourage sleep-polling while a wake is armed — task-notify replaces exactly that.
+  pi.on("tool_call", async (event) => {
+    if (!isToolCallEventType("bash", event)) return;
+    const waiting = [...tasks.values()].filter((t) => t.status === "waiting").map((t) => t.label);
+    const reason = shouldBlockPoll(String((event.input as { command?: string })?.command ?? ""), waiting);
+    if (reason) return { block: true, reason };
+  });
   pi.on("session_start", async (_event, ctx) => {
     await current?.close();
     if (tick) clearInterval(tick);

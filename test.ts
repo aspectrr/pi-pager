@@ -3,7 +3,7 @@ import { strict as assert } from "node:assert";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { formatFileSignal, fmtDuration, parseWake, startNotifier } from "./task-notify.ts";
+import { formatFileSignal, fmtDuration, parseWake, shouldBlockPoll, startNotifier } from "./task-notify.ts";
 
 const got: string[] = [];
 const wait = async (ms = 3000) => {
@@ -76,5 +76,12 @@ assert.equal(parseWake("[task-notify]"), null);
 assert.equal(parseWake("hello world"), null);
 assert.equal(fmtDuration(125_000), "2m05s");
 
+const POLL = "sleep 90; tail -4 ~/.cache/pi/proc/x.log; pgrep -f 'rclone copy' >/dev/null && echo UPLOADING || echo DONE_OR_DEAD";
+assert.match(String(shouldBlockPoll(POLL, ["TPT upload"])), /wake armed/); // the exact TPT screenshot poll
+assert.equal(shouldBlockPoll(POLL, []), null); // nothing tracked → allow
+assert.equal(shouldBlockPoll("tail -4 x.log", ["a"]), null); // no sleep → allow
+assert.equal(shouldBlockPoll("nohup bash -c 'while pgrep x; do sleep 60; done; curl notify' &", ["a"]), null); // arming a watcher → allow
+assert.match(String(shouldBlockPoll("sleep 30 && echo hi", ["a"])), /wake armed/); // && isn't backgrounding
+assert.equal(shouldBlockPoll("TASKNOTIFY_ALLOW=1 sleep 30", ["a"]), null); // escape hatch
 await notifier.close();
 console.log("all task-notify checks passed");
