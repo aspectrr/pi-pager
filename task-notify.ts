@@ -392,7 +392,7 @@ export default async function taskNotify(pi: ExtensionAPI) {
     current = await startNotifier(label, {
       wake: (text) => {
         try {
-          void pi.sendUserMessage(text);
+          void pi.sendUserMessage(text, { deliverAs: "followUp" }); // queue if a wake turn is already running
         } catch {
           // session already going down; the task's log file has the results
         }
