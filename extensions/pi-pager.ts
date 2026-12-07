@@ -1,6 +1,6 @@
-// pi-task-notify — wake an idle pi session when an external task finishes.
+// pi-pager — wake an idle pi session when an external task finishes.
 //
-// Two signals, same effect (a "[task-notify] ..." user message that starts a turn):
+// Two signals, same effect (a "[pager] ..." user message that starts a turn):
 //   1. POST http://127.0.0.1:<port>/notify?token=<t> with a text body
 //   2. Drop a file into the session's spool dir (done*.json = {label, note})
 //
@@ -21,12 +21,12 @@ import { mkdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
-const PREFIX = "[task-notify]";
+const PREFIX = "[pager]";
 const BODY_CAP = 2048;
 const BASE_PORT = 7799;
 const PORT_TRIES = 50;
-const STATE_ROOT = join(homedir(), ".local", "state", "pi-notify");
-const WIDGET_ID = "task-notify";
+const STATE_ROOT = join(homedir(), ".local", "state", "pi-pager");
+const WIDGET_ID = "pi-pager";
 const DONE_TTL_MS = 60_000; // finished entries linger in the widget for a minute
 const TICK_MS = 120; // spinner cadence
 const SPIN_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -73,9 +73,9 @@ export function formatFileSignal(raw: string, filename?: string): string {
   return `${PREFIX} ${filename ?? "task done"}`;
 }
 
-/** Pull "<label>, exit=N" out of a "[task-notify] ..." wake message. */
+/** Pull "<label>, exit=N" out of a "[pager] ..." wake message. */
 export function parseWake(prompt: string): { label: string; exit: number } | null {
-  const m = /^\[task-notify\]\s*(.+)/.exec(prompt);
+  const m = /^\[pager\]\s*(.+)/.exec(prompt);
   if (!m) return null;
   const body = m[1].trim();
   const ex = /exit[=\s]+(\d+)/.exec(body);
@@ -139,15 +139,15 @@ class LiveText extends Text {
 export function shouldBlockPoll(cmd: string, waitingLabels: string[]): string | null {
   if (waitingLabels.length === 0) return null;
   if (!/\bsleep\s+\d+/.test(cmd)) return null;
-  if (cmd.includes("TASKNOTIFY_ALLOW")) return null; // escape hatch
+  if (cmd.includes("PAGER_ALLOW")) return null; // escape hatch
   // Backgrounding a watcher (nohup / trailing &) is the CORRECT pattern — allow it.
   // Strip && and fd-redirects so `2>&1` / `&& echo` don't read as backgrounding.
   const bare = cmd.replace(/&&/g, " ").replace(/\d*>&\S*/g, " ");
   if (/nohup/.test(cmd) || /(^|\s)&(\s|$)/.test(bare)) return null;
   return (
-    `task-notify: wake armed for ${waitingLabels.map((l) => `'${l}'`).join(", ")} — polling is what task-notify replaces. ` +
+    `pi-pager: wake armed for ${waitingLabels.map((l) => `'${l}'`).join(", ")} — polling is what pi-pager replaces. ` +
     "Do NOT sleep/check; END YOUR TURN now, the wake message will start your next turn. " +
-    "(If this sleep is genuinely unrelated to tracked tasks, prefix the command with TASKNOTIFY_ALLOW=1.)"
+    "(If this sleep is genuinely unrelated to tracked tasks, prefix the command with PAGER_ALLOW=1.)"
   );
 }
 
@@ -170,7 +170,7 @@ function listenOnce(server: Server, port: number): Promise<void> {
 }
 
 export interface NotifierHandlers {
-  /** A completion signal — injected as a "[task-notify] ..." user message. */
+  /** A completion signal — injected as a "[pager] ..." user message. */
   wake(text: string): void;
   /** A progress signal — updates the widget note only, never wakes the agent. */
   progress(label: string, note: string): void;
@@ -288,7 +288,7 @@ export async function startNotifier(
       if ((err as NodeJS.ErrnoException).code !== "EADDRINUSE") throw err;
     }
   }
-  if (!port) throw new Error(`pi-task-notify: no free port near ${BASE_PORT}`);
+  if (!port) throw new Error(`pi-pager: no free port near ${BASE_PORT}`);
   await writeFile(portFile, String(port));
 
   const close = async () => {
@@ -300,7 +300,7 @@ export async function startNotifier(
   return { webhook: `http://127.0.0.1:${port}/notify?token=${token}`, spoolDir, durableDir, close };
 }
 
-export default async function taskNotify(pi: ExtensionAPI) {
+export default async function piPager(pi: ExtensionAPI) {
   const { Type } = await import("@sinclair/typebox"); // aliased to pi's bundled typebox
   let current: Notifier | null = null;
   let ui: ExtensionContext["ui"] | null = null;
@@ -444,7 +444,7 @@ export default async function taskNotify(pi: ExtensionAPI) {
       note: Type.Optional(Type.String({ description: "Initial status note, e.g. 'building image'" })),
     }),
     async execute(_id, params) {
-      if (!current) throw new Error("task-notify not started yet");
+      if (!current) throw new Error("pi-pager not started yet");
       const { label, note } = params;
       tasks.set(label, { label, status: "waiting", startedAt: Date.now(), note });
       render();
@@ -513,7 +513,7 @@ export default async function taskNotify(pi: ExtensionAPI) {
     if (wake) complete(wake.label, wake.exit);
   });
 
-  // Discourage sleep-polling while a wake is armed — task-notify replaces exactly that.
+  // Discourage sleep-polling while a wake is armed — pi-pager replaces exactly that.
   pi.on("tool_call", async (event) => {
     if (!isToolCallEventType("bash", event)) return;
     const waiting = [...tasks.values()].filter((t) => t.status === "waiting").map((t) => t.label);

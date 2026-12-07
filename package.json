@@ -1,0 +1,26 @@
+{
+  "name": "pi-pager",
+  "version": "1.0.0",
+  "description": "Wake an idle pi session when an external task finishes — local webhook + file spool, live 'waiting on' widget, zero polling.",
+  "keywords": ["pi-package"],
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aspectrr/pi-pager.git"
+  },
+  "scripts": {
+    "test": "bun run test.ts"
+  },
+  "files": ["extensions", "skills", "assets", "README.md", "CHANGELOG.md", "install.sh", "test.ts"],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "@sinclair/typebox": "*"
+  },
+  "pi": {
+    "extensions": ["./extensions/pi-pager.ts"],
+    "skills": ["./skills"],
+    "image": "./assets/demo.gif"
+  }
+}

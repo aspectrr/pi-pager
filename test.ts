@@ -3,7 +3,7 @@ import { strict as assert } from "node:assert";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { formatFileSignal, fmtDuration, parseWake, restoredTask, shouldBlockPoll, startNotifier, widgetLines, type Fg } from "./task-notify.ts";
+import { formatFileSignal, fmtDuration, parseWake, restoredTask, shouldBlockPoll, startNotifier, widgetLines, type Fg } from "./extensions/pi-pager.ts";
 
 const got: string[] = [];
 const wait = async (ms = 3000) => {
@@ -21,7 +21,7 @@ const base = notifier.webhook.split("/notify")[0];
 const res = await fetch(notifier.webhook, { method: "POST", body: "smoke test" });
 assert.equal(res.status, 200);
 await wait();
-assert.ok(got.includes("[task-notify] smoke test"), `webhook wake missing, got: ${JSON.stringify(got)}`);
+assert.ok(got.includes("[pager] smoke test"), `webhook wake missing, got: ${JSON.stringify(got)}`);
 
 // webhook: bad token → 404, nothing injected
 const badUrl = notifier.webhook.replace(/token=./, "token=wrong");
@@ -38,9 +38,9 @@ await writeFile(join(notifier.spoolDir, "done.json"), JSON.stringify({ label: "b
 // spool: non-json filename
 await writeFile(join(notifier.spoolDir, "finished.txt"), "");
 await wait(5000);
-assert.ok(got.includes("[task-notify] build: exit 0"), `json spool missing, got: ${JSON.stringify(got)}`);
-assert.ok(got.includes("[task-notify] finished.txt"), `filename spool missing, got: ${JSON.stringify(got)}`);
-assert.deepEqual([...got].sort(), ["[task-notify] build: exit 0", "[task-notify] finished.txt"]); // consumed, order irrelevant
+assert.ok(got.includes("[pager] build: exit 0"), `json spool missing, got: ${JSON.stringify(got)}`);
+assert.ok(got.includes("[pager] finished.txt"), `filename spool missing, got: ${JSON.stringify(got)}`);
+assert.deepEqual([...got].sort(), ["[pager] build: exit 0", "[pager] finished.txt"]); // consumed, order irrelevant
 
 // progress endpoint: POST body → progress handler, NO wake
 progress.length = 0;
@@ -64,15 +64,15 @@ assert.ok(progress.some(([l, n]) => l === "files" && n === "50/100"), "spool pro
 assert.deepEqual(got, [], "spool progress must never wake the agent");
 
 // formatFileSignal edge cases
-assert.equal(formatFileSignal('{"label":"a"}', "x.json"), "[task-notify] a");
-assert.equal(formatFileSignal("not json{", "x.json"), "[task-notify] x.json");
-assert.equal(formatFileSignal("  hi  "), "[task-notify] hi");
+assert.equal(formatFileSignal('{"label":"a"}', "x.json"), "[pager] a");
+assert.equal(formatFileSignal("not json{", "x.json"), "[pager] x.json");
+assert.equal(formatFileSignal("  hi  "), "[pager] hi");
 
 // parseWake + fmtDuration
-assert.deepEqual(parseWake("[task-notify] tests, exit=0"), { label: "tests", exit: 0 });
-assert.deepEqual(parseWake("[task-notify] build: exit 2"), { label: "build", exit: 2 });
-assert.deepEqual(parseWake("[task-notify] deploy done"), { label: "deploy done", exit: 0 });
-assert.equal(parseWake("[task-notify]"), null);
+assert.deepEqual(parseWake("[pager] tests, exit=0"), { label: "tests", exit: 0 });
+assert.deepEqual(parseWake("[pager] build: exit 2"), { label: "build", exit: 2 });
+assert.deepEqual(parseWake("[pager] deploy done"), { label: "deploy done", exit: 0 });
+assert.equal(parseWake("[pager]"), null);
 assert.equal(parseWake("hello world"), null);
 assert.equal(fmtDuration(125_000), "2m05s");
 
@@ -82,7 +82,7 @@ assert.equal(shouldBlockPoll(POLL, []), null); // nothing tracked → allow
 assert.equal(shouldBlockPoll("tail -4 x.log", ["a"]), null); // no sleep → allow
 assert.equal(shouldBlockPoll("nohup bash -c 'while pgrep x; do sleep 60; done; curl notify' &", ["a"]), null); // arming a watcher → allow
 assert.match(String(shouldBlockPoll("sleep 30 && echo hi", ["a"])), /wake armed/); // && isn't backgrounding
-assert.equal(shouldBlockPoll("TASKNOTIFY_ALLOW=1 sleep 30", ["a"]), null); // escape hatch
+assert.equal(shouldBlockPoll("PAGER_ALLOW=1 sleep 30", ["a"]), null); // escape hatch
 
 // stale restore: >24h waiting → failed; fresh waiting and finished entries untouched
 const DAY = 24 * 60 * 60 * 1000;
@@ -109,5 +109,5 @@ await notifier.close();
 const reborn = await startNotifier(`test-${process.pid}`, { wake: () => {}, progress: () => {} });
 assert.equal(reborn.webhook, notifier.webhook, "webhook must survive restart (watchers keep working)");
 await reborn.close();
-await rm("/Users/collinpfeifer/.local/state/pi-notify/test-" + process.pid, { recursive: true, force: true }); // clean durable dir
-console.log("all task-notify checks passed");
+await rm("/Users/collinpfeifer/.local/state/pi-pager/test-" + process.pid, { recursive: true, force: true }); // clean durable dir
+console.log("all pi-pager checks passed");

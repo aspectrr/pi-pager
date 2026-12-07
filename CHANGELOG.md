@@ -1,0 +1,9 @@
+# Changelog
+
+## 1.0.0 - 2026-12-07
+
+- First public release (formerly `pi-task-notify`).
+- Webhook + file-spool wakes that start a real agent turn.
+- Live themed "waiting on" widget with braille spinner, elapsed time, notes, ✓/✗ marks.
+- `/progress` endpoint for live widget updates without waking.
+- `/tasks` command and `task_track` tool; restart- and `/reload`-resilient state.

@@ -1,11 +1,11 @@
 ---
-name: task-notify
-description: Wake this pi session when a backgrounded or external task finishes, instead of polling with timeouts, and show what you're waiting on in the waiting-on widget. Use when you want to run a long command (build, test suite, deploy, batch job) without sitting in a sleep/timeout loop, when you see "[task-notify]" messages, when the user says "notify me when done", "webhook", "wake up when it finishes", or asks what you're waiting on.
+name: pi-pager
+description: Wake this pi session when a backgrounded or external task finishes, instead of polling with timeouts, and show what you're waiting on in the waiting-on widget. Use when you want to run a long command (build, test suite, deploy, batch job) without sitting in a sleep/timeout loop, when you see "[pager]" messages, when the user says "notify me when done", "webhook", "wake up when it finishes", or asks what you're waiting on.
 ---
 
-# task-notify
+# pi-pager
 
-This session has a local webhook + file spool (from the `pi-task-notify` extension) and a live "waiting on" widget above the editor. A signal arrives as a `[task-notify] ...` user message and starts a turn — no polling needed. Finished tasks show as ✓/✗ in the widget for a minute.
+This session has a local webhook + file spool (from the `pi-pager` extension) and a live "waiting on" widget above the editor. A signal arrives as a `[pager] ...` user message and starts a turn — no polling needed. Finished tasks show as ✓/✗ in the widget for a minute.
 
 ## When to use
 
@@ -35,7 +35,7 @@ Any external command you expect to run longer than ~30 seconds where you would o
    ```bash
    curl -s "<progressUrl>&label=npm%20tests" -d '12/17 checks passed'
    ```
-3. END YOUR TURN. Do not sleep, poll, or check on the task — the `[task-notify] <label>, exit=N` wake message starts your next turn; read the log and continue.
+3. END YOUR TURN. Do not sleep, poll, or check on the task — the `[pager] <label>, exit=N` wake message starts your next turn; read the log and continue.
 
 Tracking survives `/reload` and pi restarts: the widget restores waiting tasks and the webhook keeps the same port+token, so already-running watchers keep working. The `--retry` flags bridge brief restart windows.
 

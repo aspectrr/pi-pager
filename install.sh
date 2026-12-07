@@ -14,7 +14,7 @@ install_link() { # <target> <link-path>
   ln -sfn "$1" "$2"
 }
 
-install_link "$PWD/task-notify.ts" "$PI_DIR/extensions/task-notify.ts"
-install_link "$PWD/skills/task-notify" "$PI_DIR/skills/task-notify"
+install_link "$PWD/extensions/pi-pager.ts" "$PI_DIR/extensions/pi-pager.ts"
+install_link "$PWD/skills/pi-pager" "$PI_DIR/skills/pi-pager"
 
 echo "installed. restart pi (or /reload) to load the extension."
