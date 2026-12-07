@@ -3,7 +3,7 @@ import { strict as assert } from "node:assert";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { formatFileSignal, fmtDuration, parseWake, shouldBlockPoll, startNotifier } from "./task-notify.ts";
+import { formatFileSignal, fmtDuration, parseWake, restoredTask, shouldBlockPoll, startNotifier, widgetLines, type Fg } from "./task-notify.ts";
 
 const got: string[] = [];
 const wait = async (ms = 3000) => {
@@ -83,6 +83,26 @@ assert.equal(shouldBlockPoll("tail -4 x.log", ["a"]), null); // no sleep → all
 assert.equal(shouldBlockPoll("nohup bash -c 'while pgrep x; do sleep 60; done; curl notify' &", ["a"]), null); // arming a watcher → allow
 assert.match(String(shouldBlockPoll("sleep 30 && echo hi", ["a"])), /wake armed/); // && isn't backgrounding
 assert.equal(shouldBlockPoll("TASKNOTIFY_ALLOW=1 sleep 30", ["a"]), null); // escape hatch
+
+// stale restore: >24h waiting → failed; fresh waiting and finished entries untouched
+const DAY = 24 * 60 * 60 * 1000;
+assert.deepEqual(restoredTask({ label: "ci", status: "waiting", startedAt: Date.now() - 2 * DAY }, Date.now()).status, "failed");
+assert.match(restoredTask({ label: "ci", status: "waiting", startedAt: Date.now() - 2 * DAY }, Date.now()).note ?? "", /stale/);
+assert.deepEqual(restoredTask({ label: "ci", status: "waiting", startedAt: Date.now() - DAY / 2 }, Date.now()).status, "waiting");
+assert.deepEqual(restoredTask({ label: "ci", status: "done", startedAt: Date.now() - 9 * DAY }, Date.now()).status, "done");
+
+// themed widget hierarchy: accent spinner/marks, muted header, dim durations/notes
+const fg: Fg = (role, text) => `<${role}>${text}</${role}>`;
+const start = Date.now();
+const wl = widgetLines(fg, [
+  { label: "ci", status: "waiting", startedAt: start, note: "watching checks" },
+  { label: "build", status: "done", startedAt: start, note: "exit=0" },
+  { label: "deploy", status: "failed", startedAt: start },
+], 3, start + 65_000);
+assert.match(wl[0], /<accent>.<\/accent> <muted>waiting on<\/muted> <accent>1<\/accent>/);
+assert.match(wl[1], /  <accent>.<\/accent> ci  <dim>1m05s<\/dim> <dim>— watching checks<\/dim>/);
+assert.match(wl[2], /<success>✓<\/success> build <dim>\(exit=0\)<\/dim>/);
+assert.match(wl[3], /<error>✗<\/error> deploy <dim>\(failed\)<\/dim>/);
 await notifier.close();
 
 // restart resilience: same label → same token + same preferred port → same webhook

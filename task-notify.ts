@@ -11,7 +11,9 @@
 // imports so test.ts can run it standalone; pi glue lives in the default export.
 
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
+import type { Component, TUI } from "@earendil-works/pi-tui";
 import { createServer, type RequestListener, type Server } from "node:http";
 import { randomBytes } from "node:crypto";
 import { watch } from "node:fs";
@@ -29,13 +31,20 @@ const DONE_TTL_MS = 60_000; // finished entries linger in the widget for a minut
 const TICK_MS = 120; // spinner cadence
 const SPIN_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+const STALE_RESTORE_MS = 24 * 60 * 60 * 1000;
 type TaskStatus = "waiting" | "done" | "failed";
 
-interface TrackedTask {
+export interface TrackedTask {
   label: string;
   status: TaskStatus;
   startedAt: number;
   note?: string;
+}
+
+/** Waiting tasks unconfirmed for over a day restore as failed — the watcher is almost certainly gone. */
+export function restoredTask(t: TrackedTask, now: number): TrackedTask {
+  if (t.status !== "waiting" || now - t.startedAt < STALE_RESTORE_MS) return t;
+  return { ...t, status: "failed", note: "stale: never confirmed (>24h) — check the task's log if still relevant" };
 }
 
 export interface Notifier {
@@ -80,6 +89,49 @@ export function fmtDuration(ms: number): string {
   return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
 }
 
+export type Fg = (role: "accent" | "muted" | "dim" | "success" | "error", text: string) => string;
+
+/** Widget lines with theme roles applied — pure so test.ts can check the hierarchy. */
+export function widgetLines(fg: Fg, all: TrackedTask[], frame: number, now: number): string[] {
+  const spin = SPIN_FRAMES[frame % SPIN_FRAMES.length];
+  const lines: string[] = [];
+  const waiting = all.filter((t) => t.status === "waiting");
+  const finished = all.filter((t) => t.status !== "waiting");
+  if (waiting.length > 0) {
+    lines.push(`${fg("accent", spin)} ${fg("muted", "waiting on")} ${fg("accent", String(waiting.length))}`);
+    for (const t of waiting) {
+      const dur = fg("dim", fmtDuration(now - t.startedAt));
+      const note = t.note ? ` ${fg("dim", `— ${t.note}`)}` : "";
+      lines.push(`  ${fg("accent", spin)} ${t.label}  ${dur}${note}`);
+    }
+  }
+  for (const t of finished) {
+    const mark = t.status === "done" ? fg("success", "✓") : fg("error", "✗");
+    lines.push(`${mark} ${t.label} ${fg("dim", `(${t.note ?? t.status})`)}`);
+  }
+  return lines;
+}
+
+/** Rebuilds its string on render, like pi's internal ThemedText — survives theme switches. */
+class LiveText extends Text {
+  private build: () => string;
+  private stale = true;
+  constructor(build: () => string) {
+    super("", 0, 0);
+    this.build = build;
+  }
+  override invalidate() {
+    super.invalidate();
+    this.stale = true;
+  }
+  override render(width: number): readonly string[] {
+    if (this.stale) {
+      this.stale = false;
+      this.setText(this.build());
+    }
+    return super.render(width);
+  }
+}
 /**
  * Block foreground sleep-poll commands while a wake is armed (agent-side discipline the model lacks).
  * Returns the block reason, or null to allow.
@@ -257,6 +309,8 @@ export default async function taskNotify(pi: ExtensionAPI) {
 
   let widgetShown = false;
   let frame = 0;
+  let widgetText: LiveText | null = null;
+  let tuiRef: TUI | null = null;
   const render = () => {
     try {
       if (!ui) return;
@@ -264,26 +318,26 @@ export default async function taskNotify(pi: ExtensionAPI) {
         if (widgetShown) {
           ui.setWidget(WIDGET_ID, undefined);
           widgetShown = false;
+          widgetText = null;
         }
         return;
       }
-      const spin = SPIN_FRAMES[frame % SPIN_FRAMES.length];
-      const lines: string[] = [];
-      const all = [...tasks.values()];
-      const waiting = all.filter((t) => t.status === "waiting");
-      const finished = all.filter((t) => t.status !== "waiting");
-      if (waiting.length > 0) {
-        lines.push(`${spin} waiting on ${waiting.length}`);
-        for (const t of waiting) {
-          lines.push(`  ${spin} ${t.label}  ${fmtDuration(Date.now() - t.startedAt)}${t.note ? ` — ${t.note}` : ""}`);
-        }
+      if (!widgetShown) {
+        // Theme-aware component: rebuilt from live state on every render, so the spinner
+        // animates and theme switches restyle it without re-registering the widget.
+        ui.setWidget(WIDGET_ID, (tui, theme) => {
+          tuiRef = tui;
+          const fg: Fg = (role, text) => theme.fg(role, text);
+          widgetText = new LiveText(
+            () => widgetLines(fg, [...tasks.values()], frame, Date.now()).join("\n"),
+          );
+          return widgetText;
+        });
+        widgetShown = true;
+        return;
       }
-      for (const t of finished) {
-        const mark = t.status === "done" ? "✓" : "✗";
-        lines.push(`${mark} ${t.label} (${t.note ?? t.status})`);
-      }
-      ui.setWidget(WIDGET_ID, lines.slice(0, 9));
-      widgetShown = true;
+      widgetText?.invalidate();
+      tuiRef?.requestRender();
     } catch {
       // ui gone (session shutting down); next render is guarded the same way
     }
@@ -300,11 +354,9 @@ export default async function taskNotify(pi: ExtensionAPI) {
 
   const applyProgress = (label: string, note: string) => {
     const existing = tasks.get(label);
-    if (existing && existing.status === "waiting") {
-      tasks.set(label, { ...existing, note });
-    } else {
-      tasks.set(label, { label, status: "waiting", startedAt: existing?.startedAt ?? Date.now(), note });
-    }
+    if (existing && existing.status !== "waiting") return; // never resurrect finished tasks
+    if (existing) tasks.set(label, { ...existing, note });
+    else tasks.set(label, { label, status: "waiting", startedAt: Date.now(), note });
     render();
     persist();
   };
@@ -314,6 +366,7 @@ export default async function taskNotify(pi: ExtensionAPI) {
       if (tasks.get(key)?.status !== "waiting") {
         tasks.delete(key);
         render();
+        persist(); // keep tasks.json in step so an empty tracker really empties it
       }
     }, DONE_TTL_MS);
   };
@@ -348,6 +401,35 @@ export default async function taskNotify(pi: ExtensionAPI) {
       )
       .join("\n");
   };
+
+  pi.registerCommand("tasks", {
+    description: "Inspect or clear the 'waiting on' tracker (/tasks, /tasks clear, /tasks done|fail <label>)",
+    getArgumentCompletions: (prefix: string) => {
+      const subs = ["list", "clear", "done", "fail"].filter((s) => s.startsWith(prefix));
+      return subs.length ? subs.map((s) => ({ value: s, label: s })) : null;
+    },
+    handler: async (args, ctx) => {
+      const [sub, ...rest] = (args ?? "").trim().split(/\s+/).filter(Boolean);
+      if (!sub || sub === "list") {
+        ctx.ui?.notify(listText(), "info");
+        return;
+      }
+      if (sub === "clear") {
+        tasks.clear();
+        render();
+        persist();
+        ctx.ui?.notify("tracker cleared", "info");
+        return;
+      }
+      const label = rest.join(" ");
+      if ((sub === "done" || sub === "fail") && label) {
+        complete(label, sub === "done" ? 0 : 1);
+        ctx.ui?.notify(`${sub}: ${label}`, "info");
+        return;
+      }
+      ctx.ui?.notify("usage: /tasks [list] | /tasks clear | /tasks done|fail <label>", "info");
+    },
+  });
 
   pi.registerTool({
     name: "notify_url",
@@ -425,7 +507,8 @@ export default async function taskNotify(pi: ExtensionAPI) {
   });
 
   pi.on("before_agent_start", async (event) => {
-    // Auto-complete tracked tasks when a wake message starts a turn.
+    // Fallback auto-complete: wakes complete at signal time (see wake handler below); this
+    // only catches wake text that reaches a run start by another route (e.g. pasted by hand).
     const wake = parseWake(event.prompt ?? "");
     if (wake) complete(wake.label, wake.exit);
   });
@@ -453,6 +536,10 @@ export default async function taskNotify(pi: ExtensionAPI) {
       .slice(0, 64);
     current = await startNotifier(label, {
       wake: (text) => {
+        // Complete at SIGNAL time, not turn time: a wake arriving mid-turn is pulled as a
+        // follow-up inside the same run, so before_agent_start never fires for it.
+        const w = parseWake(text);
+        if (w) complete(w.label, w.exit);
         try {
           void pi.sendUserMessage(text, { deliverAs: "followUp" }); // queue if a wake turn is already running
         } catch {
@@ -464,7 +551,12 @@ export default async function taskNotify(pi: ExtensionAPI) {
     // Restore tasks tracked before a /reload or restart (watchers may still be running).
     try {
       const saved = JSON.parse(await readFile(join(current.durableDir, "tasks.json"), "utf8")) as TrackedTask[];
-      for (const t of saved) if (t.status === "waiting") tasks.set(t.label, t);
+      for (const t of saved) {
+        if (t.status !== "waiting") continue;
+        const r = restoredTask(t, Date.now()); // >24h unconfirmed watchers are dead, restore failed
+        tasks.set(r.label, r);
+        if (r.status !== "waiting") expireLater(r.label);
+      }
     } catch {}
     render();
   });

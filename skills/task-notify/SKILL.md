@@ -49,5 +49,6 @@ No HTTP available (restricted env)? Write `{"label":"npm tests","note":"exit 0"}
 - Always include `exit=$?` in the payload — nonzero exit marks the task failed.
 - Log task output to a file (`tee`); the webhook payload is capped at 2048 bytes.
 - One notify per task. Never fire inside a loop.
-- If the curl fails (this session exited), fall back to checking the log file on your next turn.
+- A wake that arrives while you're mid-turn auto-completes the tracker immediately, but the message queues and only reaches you when the current turn ends — don't assume the wake is lost because it didn't interrupt you.
+- If a task finished without a wake firing (session exited, curl failed), clear the stuck entry yourself: `task_track {"action":"done","label":...}` (or `/tasks clear` for the human).
 - `nohup` + redirect so the backgrounded command survives the bash tool call.

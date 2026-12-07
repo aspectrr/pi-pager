@@ -35,13 +35,25 @@ task_track {"action":"done"|"failed", "label":"npm tests"}            # manual c
 task_track {"action":"list"|"clear"}
 ```
 
+As the human, you can also drive the tracker from the prompt bar:
+
+```text
+/tasks                      # show tracker state
+/tasks clear                # clear all entries (kills a stuck spinner)
+/tasks done <label>         # manually mark one finished (or: /tasks fail <label>)
+```
+
+The widget is rendered with the session's theme (accent spinner and marks, dim durations and notes), so it matches whatever theme pi is running — including custom themes from `<agent-dir>/themes/`.
+
 While a task runs, the label spins (braille loader, 120 ms) with its elapsed time and latest note. The running task can push live progress — updates the widget only, never wakes the agent:
 
 ```bash
 curl -s "http://127.0.0.1:<port>/progress?token=<t>&label=npm%20tests" -d '12/17 checks passed'
 ```
 
-When a `[task-notify] <label>, exit=N` wake arrives, the matching task auto-completes (✓/✗; unmatched wakes still flash) and the entry clears after a minute.
+When a `[task-notify] <label>, exit=N` signal arrives, the matching task auto-completes (✓/✗) immediately — even if the wake lands mid-turn (then it queues and starts your next turn when the current one ends). Unmatched wakes still flash. Finished entries clear after a minute.
+
+Watchers unconfirmed for over 24h restore as ✗ stale instead of spinning forever after a restart; a session killed mid-wait leaves at most one stale spinner, clearable with `/tasks clear`.
 
 ## State & cleanup
 
