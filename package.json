@@ -16,7 +16,8 @@
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*",
-    "@sinclair/typebox": "*"
+    "@sinclair/typebox": "*",
+    "typebox": "*"
   },
   "pi": {
     "extensions": ["./extensions/pi-pager.ts"],
