@@ -7,3 +7,7 @@
 - Live themed "waiting on" widget with braille spinner, elapsed time, notes, ✓/✗ marks.
 - `/progress` endpoint for live widget updates without waking.
 - `/tasks` command and `task_track` tool; restart- and `/reload`-resilient state.
+
+## 1.0.1 - 2026-12-07
+
+- Drop install.sh — `pi install npm:pi-pager` is the only install path.

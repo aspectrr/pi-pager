@@ -12,7 +12,7 @@
   "scripts": {
     "test": "bun run test.ts"
   },
-  "files": ["extensions", "skills", "assets", "README.md", "CHANGELOG.md", "install.sh", "test.ts"],
+  "files": ["extensions", "skills", "assets", "README.md", "CHANGELOG.md", "test.ts"],
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*",

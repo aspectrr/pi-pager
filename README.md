@@ -13,9 +13,7 @@ Agents are terrible at waiting. Left alone they poll with `sleep` loops, burning
 ## Install
 
 ```bash
-pi install npm:pi-pager        # npm
-# or, from a clone:
-./install.sh                   # symlinks extension + skill into ~/.pi/agent
+pi install npm:pi-pager
 ```
 
 Restart pi (or `/reload`). That's it — the extension registers two tools (`notify_url`, `task_track`) and a skill that teaches your agent the pattern.
