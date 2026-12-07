@@ -1,5 +1,5 @@
 # pi-pager
-
+[![npm](https://img.shields.io/npm/v/pi-pager)](https://www.npmjs.com/package/pi-pager) [![license](https://img.shields.io/npm/l/pi-pager)](LICENSE)
 <p align="center">
   <img src="assets/demo.gif" alt="pi-pager demo: an idle pi session gets woken by a webhook the moment a background build finishes" width="100%">
 </p>
