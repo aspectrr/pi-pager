@@ -1,6 +1,6 @@
 {
   "name": "pi-pager",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Wake an idle pi session when an external task finishes — local webhook + file spool, live 'waiting on' widget, zero polling.",
   "keywords": ["pi-package"],
   "license": "MIT",
