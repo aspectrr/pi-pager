@@ -16,29 +16,29 @@ Agents are terrible at waiting. Left alone they poll with `sleep` loops, burning
 pi install npm:pi-pager
 ```
 
-Restart pi (or `/reload`). That's it — the extension registers two tools (`notify_url`, `task_track`) and a skill that teaches your agent the pattern.
+Restart pi (or `/reload`). The extension registers `pager` for arming wakes and `task_track` for inspecting them.
 
 ## Usage
 
-Ask for something long. The agent calls `notify_url {"label": "npm tests"}` — one call registers the task in the widget *and* returns a ready-to-paste webhook tail — then backgrounds the task and ends its turn:
+Ask for something long. `pager {"label":"npm tests"}` tracks it and returns a `curlTail` that captures the exit code. Append that tail after the job in a host-owned runner, then end the turn. With the `proc` tool, for example:
 
-```bash
-nohup bash -c 'npm test 2>&1 | tee /tmp/tests.log; curl -s -m 5 "<webhook>" -d "npm tests, exit=$?"' >/dev/null 2>&1 &
+```text
+proc {"action":"start","name":"npm tests","command":"npm test > /tmp/tests.log 2>&1; code=$?; curl -fsS -m 5 --retry 5 --retry-delay 30 --retry-all-errors '<webhook>' -d \"npm tests, exit=$code\""}
 ```
 
-When the curl fires, the session wakes with `[pager] npm tests, exit=0`, the widget flips to ✓, and the agent picks up where it left off. A running task can stream live progress to the widget (no wake) via the `/progress` endpoint, so you watch `step 3/5` tick by while the agent stays idle. `pi` sub-agents don't need this — the built-in background-agent mechanism already wakes the session.
+If `proc` is unavailable, use an external job runner (CI, launchd, systemd). A `nohup ... &` child launched by a Pi bash tool may die when the tool or turn ends, before it can curl. When the curl fires, the session receives `[pager] npm tests, exit=0` and the widget flips to ✓. Progress can update the widget without waking the agent through `/progress`. Pi sub-agents already have their own wake mechanism.
 
 ## Signals
 
 - `POST http://127.0.0.1:<port>/notify?token=<t>` with a one-line text body (2 KB cap)
 - `POST …/progress?token=<t>&label=<label>` — widget-only note update, never wakes
-- Drop `done*.json` (`{"label": "...", "note": "..."}`) or any file into the session's spool dir
+- Drop `done*.json` (`{"label": "...", "note": "..."}`) into the current session's spool dir. Write a hidden temp file there, then atomically rename it to a unique `done-*.json` name to avoid a partial read.
 
-Wrong or missing token → 404. Each session gets its own port (from 7799 up) and token; a signal wakes only its own session.
+Wrong or missing token → 404. Each session gets its own port (from 7799 up) and token. HTTP `ok` confirms receipt by the webhook, not that Pi has processed the queued message; check the job log if an expected wake never arrives.
 
 ## The waiting-on widget
 
-Calling `notify_url` registers the task; `task_track` inspects and updates it:
+Calling `pager` registers the task; `task_track` inspects and updates it:
 
 ```bash
 task_track {"action":"update", "label":"npm tests", "note":"65%"}   # progress note
@@ -58,8 +58,8 @@ Wakes auto-complete their matching label even when they land mid-turn (then queu
 
 ## State & cleanup
 
-- Durable per-session state: `~/.local/state/pi-pager/<session>/` — `token`, `port`, `tasks.json`. Survives `/reload` and restarts: the extension re-binds the saved port and restores the token, so **already-running watchers keep working**.
-- Per-process spool: `<session>/runtime-<pid>/spool/`, removed on clean shutdown. A `kill -9`'d pi may leave a small `runtime-*` dir — safe to delete.
+- Durable per-session state: `~/.local/state/pi-pager/<session>/` — `token`, `port`, `tasks.json`. The extension re-binds the port and restores the token after `/reload` or restart. Jobs must also survive independently, and the curl retries bridge brief restart windows.
+- Per-process spool: `<session>/runtime-<pid>/spool/`, removed on clean shutdown; request a new path after restart. Pre-existing files in the current runtime's spool are drained at startup. A `kill -9`'d Pi may leave a small `runtime-*` dir.
 - Waiting tasks unconfirmed for >24h restore as ✗ stale instead of spinning forever.
 
 ## Verify
@@ -68,7 +68,7 @@ Wakes auto-complete their matching label even when they land mid-turn (then queu
 bun run test.ts   # standalone asserts, no pi needed
 ```
 
-Live check: start pi, call `notify_url`, curl the webhook — the message appears and the agent responds.
+Live check: start pi, call `pager`, POST to its webhook — the message appears and the agent responds.
 
 ## License
 
