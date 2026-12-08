@@ -45,5 +45,5 @@ No HTTP available? Write to a hidden temp file in the current `spoolDir`, then r
 - Log task output to a file; the webhook payload is capped at 2048 bytes.
 - One notify per task. Never fire inside a loop.
 - A wake that arrives while you're mid-turn auto-completes the tracker immediately, but the message queues and only reaches you when the current turn ends — don't assume the wake is lost because it didn't interrupt you.
-- If a task finished without a wake firing (session exited, curl failed), clear the stuck entry yourself: `task_track {"action":"done","label":...}` (or `/tasks clear` for the human).
+- If a task finished without a wake firing (session exited, curl failed), clear the stuck entry yourself: `task_track {"action":"done","label":...}` (or `/pager clear` for the human).
 - HTTP `ok` means the webhook handler received the signal, not that the agent has already processed the queued message. If a timer's wake is missing, check its output file or runner log first.

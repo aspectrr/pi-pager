@@ -49,9 +49,9 @@ task_track {"action":"list"|"clear"}
 The widget renders with your session theme (accent spinner, dim notes) and animates a braille spinner with elapsed time. As the human you can drive it from the prompt bar:
 
 ```text
-/tasks                  # show tracker state
-/tasks clear            # clear all entries (kills a stuck spinner)
-/tasks done <label>     # manually mark one finished (or: /tasks fail <label>)
+/pager                  # show tracker state
+/pager clear            # clear all entries (kills a stuck spinner)
+/pager done <label>     # manually mark one finished (or: /pager fail <label>)
 ```
 
 Wakes auto-complete their matching label even when they land mid-turn (then queue and start your next turn when it ends). Finished entries clear after a minute.

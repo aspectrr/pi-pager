@@ -417,8 +417,8 @@ export default async function piPager(pi: ExtensionAPI) {
       .join("\n");
   };
 
-  pi.registerCommand("tasks", {
-    description: "Inspect or clear the 'waiting on' tracker (/tasks, /tasks clear, /tasks done|fail <label>)",
+  pi.registerCommand("pager", {
+    description: "Inspect or clear the 'waiting on' tracker (/pager, /pager clear, /pager done|fail <label>)",
     getArgumentCompletions: (prefix: string) => {
       const subs = ["list", "clear", "done", "fail"].filter((s) => s.startsWith(prefix));
       return subs.length ? subs.map((s) => ({ value: s, label: s })) : null;
@@ -442,7 +442,7 @@ export default async function piPager(pi: ExtensionAPI) {
         ctx.ui?.notify(`${sub}: ${label}`, "info");
         return;
       }
-      ctx.ui?.notify("usage: /tasks [list] | /tasks clear | /tasks done|fail <label>", "info");
+      ctx.ui?.notify("usage: /pager [list] | /pager clear | /pager done|fail <label>", "info");
     },
   });
 
