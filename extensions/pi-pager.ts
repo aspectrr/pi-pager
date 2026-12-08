@@ -4,7 +4,7 @@
 //   1. POST http://127.0.0.1:<port>/notify?token=<t> with a text body
 //   2. Drop a file into the session's spool dir (done*.json = {label, note})
 //
-// Plus a live "waiting on" widget (ctx.ui.setWidget); notify_url({label}) registers a task and
+// Plus a live "waiting on" widget (ctx.ui.setWidget); pager({label}) registers a task and
 // task_track updates/inspects it; webhook wakes auto-complete matching labels.
 //
 // Core (startNotifier/formatSignal/formatFileSignal/parseWake) has zero pi
@@ -17,7 +17,7 @@ import type { Component, TUI } from "@earendil-works/pi-tui";
 import { createServer, type RequestListener, type Server } from "node:http";
 import { randomBytes } from "node:crypto";
 import { watch } from "node:fs";
-import { mkdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -133,20 +133,20 @@ class LiveText extends Text {
   }
 }
 /**
- * Block foreground sleep-poll commands while a wake is armed (agent-side discipline the model lacks).
+ * Block sleep-polling and turn-scoped timers while a wake is armed.
  * Returns the block reason, or null to allow.
  */
 export function shouldBlockPoll(cmd: string, waitingLabels: string[]): string | null {
   if (waitingLabels.length === 0) return null;
   if (!/\bsleep\s+\d+/.test(cmd)) return null;
   if (cmd.includes("PAGER_ALLOW")) return null; // escape hatch
-  // Backgrounding a watcher (nohup / trailing &) is the CORRECT pattern — allow it.
-  // Strip && and fd-redirects so `2>&1` / `&& echo` don't read as backgrounding.
+  // A shell's nohup/& can still be killed with its tool/turn; use a host-owned runner.
   const bare = cmd.replace(/&&/g, " ").replace(/\d*>&\S*/g, " ");
-  if (/nohup/.test(cmd) || /(^|\s)&(\s|$)/.test(bare)) return null;
+  const background = /nohup/.test(cmd) || /(^|\s)&(\s|$)/.test(bare);
   return (
-    `pi-pager: wake armed for ${waitingLabels.map((l) => `'${l}'`).join(", ")} — polling is what pi-pager replaces. ` +
-    "Do NOT sleep/check; END YOUR TURN now, the wake message will start your next turn. " +
+    `pi-pager: wake armed for ${waitingLabels.map((l) => `'${l}'`).join(", ")} — ` +
+    (background ? "a turn-scoped background timer may be killed before notifying. " : "polling is what pi-pager replaces. ") +
+    "Run the job with proc (if available) or an external scheduler, then END YOUR TURN. " +
     "(If this sleep is genuinely unrelated to tracked tasks, prefix the command with PAGER_ALLOW=1.)"
   );
 }
@@ -196,38 +196,49 @@ export async function startNotifier(
     await writeFile(tokenFile, token);
   }
 
+  const draining = new Set<string>();
   const drain = async (filename: string) => {
-    const file = join(spoolDir, filename);
-    let raw: string;
+    if (draining.has(filename)) return;
+    draining.add(filename);
     try {
-      raw = await readFile(file, "utf8");
-    } catch {
-      await sleep(100); // writer may still be mid-write
+      const file = join(spoolDir, filename);
+      let raw: string;
       try {
         raw = await readFile(file, "utf8");
       } catch {
-        return; // vanished before we could read it
-      }
-    }
-    await unlink(file).catch(() => {});
-    if (filename.startsWith("progress")) {
-      // progress*.json = {label, note} — widget-only update, no wake
-      try {
-        const { label, note } = JSON.parse(raw.trim() || "{}") as { label?: string; note?: string };
-        if (label) {
-          handlers.progress(label, note ?? "");
-          return;
+        await sleep(100); // writer may still be mid-write
+        try {
+          raw = await readFile(file, "utf8");
+        } catch {
+          return; // vanished before we could read it
         }
-      } catch {}
-      return; // unparseable progress file — ignore, never wake on it
+      }
+      await unlink(file).catch(() => {});
+      if (filename.startsWith("progress")) {
+        // progress*.json = {label, note} — widget-only update, no wake
+        try {
+          const { label, note } = JSON.parse(raw.trim() || "{}") as { label?: string; note?: string };
+          if (label) {
+            handlers.progress(label, note ?? "");
+            return;
+          }
+        } catch {}
+        return; // unparseable progress file — ignore, never wake on it
+      }
+      handlers.wake(formatFileSignal(raw, filename));
+    } finally {
+      draining.delete(filename);
     }
-    handlers.wake(formatFileSignal(raw, filename));
   };
   const watcher = watch(spoolDir, (_event, filename) => {
     if (filename && !filename.startsWith(".")) void drain(filename);
   });
   // A concurrent session shutdown may delete our dir; degrade quietly to webhook-only.
   watcher.on("error", () => {});
+  // watch() only reports future changes; collect files left before startup, too.
+  for (const filename of await readdir(spoolDir)) {
+    if (!filename.startsWith(".")) void drain(filename);
+  }
 
   const handler: RequestListener = (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -298,6 +309,10 @@ export async function startNotifier(
   };
 
   return { webhook: `http://127.0.0.1:${port}/notify?token=${token}`, spoolDir, durableDir, close };
+}
+
+export function makeCurlTail(label: string, webhook: string): string {
+  return `code=$?; curl -fsS -m 5 --retry 5 --retry-delay 30 --retry-all-errors '${webhook}' -d '${label.replaceAll("'", "'\\''")}, exit='"$code"`;
 }
 
 export default async function piPager(pi: ExtensionAPI) {
@@ -432,13 +447,12 @@ export default async function piPager(pi: ExtensionAPI) {
   });
 
   pi.registerTool({
-    name: "notify_url",
-    label: "Notify URL",
+    name: "pager",
+    label: "Pager",
     description:
-      "Wake this session when a backgrounded task finishes. REQUIRED before backgrounding any long-running command "+
-      "(build, tests, deploy, watching a process). Call it with the task's label: it registers the task in the "+
-      "'waiting on' widget AND returns the webhook + a ready-to-paste curl tail. Background the command with that tail "+
-      "appended (`; curl -s -m 5 '<webhook>' -d '<label>, exit=$?'`), then END your turn — do not poll; the wake message starts your next turn.",
+      "Arm a wake for a background job. Give it a label; get a webhook and a curlTail that captures the job's exit code. " +
+      "Run the job with proc (if available) or an external runner, append curlTail, then end your turn. " +
+      "Turn-scoped nohup timers may die before firing; do not sleep-poll.",
     parameters: Type.Object({
       label: Type.String({ description: "Short task label, e.g. 'npm tests' — used in the widget and the wake payload" }),
       note: Type.Optional(Type.String({ description: "Initial status note, e.g. 'building image'" })),
@@ -449,13 +463,11 @@ export default async function piPager(pi: ExtensionAPI) {
       tasks.set(label, { label, status: "waiting", startedAt: Date.now(), note });
       render();
       persist();
-      // --retry bridges brief pi restarts: the watcher's curl keeps trying while pi comes back
-      const curlExample = `curl -s -m 5 --retry 5 --retry-delay 30 --retry-all-errors '${current.webhook}' -d '${label}, exit=$?'`;
+      const curlTail = makeCurlTail(label, current.webhook);
       const progressUrl = current.webhook.replace("/notify?", "/progress?");
-      const progressExample = `curl -s '${progressUrl}&label=${encodeURIComponent(label)}' -d '3/7 done'`;
       return {
         content: [
-          { type: "text", text: JSON.stringify({ tracked: label, webhook: current.webhook, progressUrl, spoolDir: current.spoolDir, curlExample, progressExample, progressHint: "your running task can POST live updates to progressUrl (body = status note); it updates the widget without waking the agent" }, null, 2) },
+          { type: "text", text: JSON.stringify({ tracked: label, curlTail, webhook: current.webhook, progressUrl, spoolDir: current.spoolDir }, null, 2) },
         ],
         details: {},
       };
@@ -466,7 +478,7 @@ export default async function piPager(pi: ExtensionAPI) {
     name: "task_track",
     label: "Task Tracker",
     description:
-      "Update/inspect the session's 'waiting on' widget. Normally you don't need this to start tracking — notify_url({label}) does that. " +
+      "Update/inspect the session's 'waiting on' widget. Normally pager({label}) starts tracking. " +
       "add: track a task with no webhook; update: change its note; done/failed: mark it finished yourself (only if no webhook will fire); " +
       "list: show current state; clear: empty the tracker. Webhook wakes auto-complete matching labels.",
     parameters: Type.Object({
@@ -534,6 +546,16 @@ export default async function piPager(pi: ExtensionAPI) {
     const label = ((sessionFile ? basename(sessionFile).replace(/\.[^.]+$/, "") : `ephemeral-${process.pid}`))
       .replace(/[^A-Za-z0-9_-]/g, "")
       .slice(0, 64);
+    // Restore before opening the watcher: a queued spool wake must complete the restored task.
+    try {
+      const saved = JSON.parse(await readFile(join(STATE_ROOT, label, "tasks.json"), "utf8")) as TrackedTask[];
+      for (const t of saved) {
+        if (t.status !== "waiting") continue;
+        const r = restoredTask(t, Date.now());
+        tasks.set(r.label, r);
+        if (r.status !== "waiting") expireLater(r.label);
+      }
+    } catch {}
     current = await startNotifier(label, {
       wake: (text) => {
         // Complete at SIGNAL time, not turn time: a wake arriving mid-turn is pulled as a
@@ -541,23 +563,14 @@ export default async function piPager(pi: ExtensionAPI) {
         const w = parseWake(text);
         if (w) complete(w.label, w.exit);
         try {
-          void pi.sendUserMessage(text, { deliverAs: "followUp" }); // queue if a wake turn is already running
+          pi.sendUserMessage(text, { deliverAs: "followUp" }); // queue if a wake turn is already running
         } catch {
           // session already going down; the task's log file has the results
         }
       },
       progress: applyProgress,
     });
-    // Restore tasks tracked before a /reload or restart (watchers may still be running).
-    try {
-      const saved = JSON.parse(await readFile(join(current.durableDir, "tasks.json"), "utf8")) as TrackedTask[];
-      for (const t of saved) {
-        if (t.status !== "waiting") continue;
-        const r = restoredTask(t, Date.now()); // >24h unconfirmed watchers are dead, restore failed
-        tasks.set(r.label, r);
-        if (r.status !== "waiting") expireLater(r.label);
-      }
-    } catch {}
+    persist(); // a spool wake may have completed before current was assigned
     render();
   });
 

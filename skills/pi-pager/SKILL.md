@@ -13,22 +13,17 @@ Any external command you expect to run longer than ~30 seconds where you would o
 
 ## Procedure
 
-1. Call `notify_url` with the task's label — one call registers it in the widget AND returns the webhook + curl tail:
+1. Call `pager` with a label — one call registers it in the widget and returns a ready-to-append `curlTail`:
 
    ```
-   notify_url {"label":"npm tests", "note":"unit suite"}
+   pager {"label":"npm tests", "note":"unit suite"}
    ```
 
-2. Background the task with the returned curl tail (label must match):
-
-   ```bash
-   nohup bash -c 'npm test 2>&1 | tee /tmp/npm-tests.log; curl -s -m 5 --retry 5 --retry-delay 30 --retry-all-errors "<webhook>" -d "npm tests, exit=$?"' >/dev/null 2>&1 &
+2. Run the job outside the turn-scoped shell. Append the returned `curlTail` after the job command; if the `proc` tool is available, launch it there (label must match):
    ```
+   proc {"action":"start","name":"npm tests","command":"npm test > /tmp/npm-tests.log 2>&1; code=$?; curl -fsS -m 5 --retry 5 --retry-delay 30 --retry-all-errors '<webhook>' -d \"npm tests, exit=$code\""}
    ```
-
-   ```bash
-   nohup bash -c 'while pgrep -f backup.py >/dev/null; do sleep 30; done; curl -s -m 5 --retry 5 --retry-delay 30 --retry-all-errors "<webhook>" -d "backup done, exit=0"' >/dev/null 2>&1 &
-   ```
+   Otherwise give that command to an external job runner (CI, launchd, systemd). `nohup ... &` inside a Pi bash tool can die with the tool or turn, even if the launch reports success.
 
    Live progress while it runs (updates the widget, does NOT wake the agent):
 
@@ -37,18 +32,18 @@ Any external command you expect to run longer than ~30 seconds where you would o
    ```
 3. END YOUR TURN. Do not sleep, poll, or check on the task — the `[pager] <label>, exit=N` wake message starts your next turn; read the log and continue.
 
-Tracking survives `/reload` and pi restarts: the widget restores waiting tasks and the webhook keeps the same port+token, so already-running watchers keep working. The `--retry` flags bridge brief restart windows.
+Tracking survives `/reload` and pi restarts: the widget restores waiting tasks and the webhook reuses its port+token. This only helps jobs that independently survive; curl retries bridge brief restart windows.
 
 Update a running task's progress with `task_track {action:"update", label:..., note:"65%"}`. If a task finished without a webhook (session restarted, curl failed), mark it yourself: `task_track {action:"done"|"failed", label:...}`.
 
-No HTTP available (restricted env)? Write `{"label":"npm tests","note":"exit 0"}` to a file in `spoolDir` instead — same wake-up and auto-complete.
+No HTTP available? Write to a hidden temp file in the current `spoolDir`, then rename to a unique `done-*.json` name; the watcher ignores hidden files and processes completed files. Fetch a new `spoolDir` after a session restart.
 
 ## Pitfalls
 
 - The webhook payload's label (text before the first comma) must match the tracked label — that's how auto-complete matches.
-- Always include `exit=$?` in the payload — nonzero exit marks the task failed.
-- Log task output to a file (`tee`); the webhook payload is capped at 2048 bytes.
+- Include `exit=N` with the actual job status — nonzero marks the task failed. Save `$?` before running curl.
+- Log task output to a file; the webhook payload is capped at 2048 bytes.
 - One notify per task. Never fire inside a loop.
 - A wake that arrives while you're mid-turn auto-completes the tracker immediately, but the message queues and only reaches you when the current turn ends — don't assume the wake is lost because it didn't interrupt you.
 - If a task finished without a wake firing (session exited, curl failed), clear the stuck entry yourself: `task_track {"action":"done","label":...}` (or `/tasks clear` for the human).
-- `nohup` + redirect so the backgrounded command survives the bash tool call.
+- HTTP `ok` means the webhook handler received the signal, not that the agent has already processed the queued message. If a timer's wake is missing, check its output file or runner log first.

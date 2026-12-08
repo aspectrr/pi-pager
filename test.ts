@@ -1,20 +1,35 @@
 // Standalone check: bun run test.ts (no pi, no typebox needed — core only).
 import { strict as assert } from "node:assert";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
-import { formatFileSignal, fmtDuration, parseWake, restoredTask, shouldBlockPoll, startNotifier, widgetLines, type Fg } from "./extensions/pi-pager.ts";
+import { formatFileSignal, fmtDuration, makeCurlTail, parseWake, restoredTask, shouldBlockPoll, startNotifier, widgetLines, type Fg } from "./extensions/pi-pager.ts";
 
 const got: string[] = [];
-const wait = async (ms = 3000) => {
-  for (let t = 0; t < ms && got.length < 2; t += 50) await new Promise((r) => setTimeout(r, 50));
+const wait = async (ms = 3000, count = 2) => {
+  for (let t = 0; t < ms && got.length < count; t += 50) await new Promise((r) => setTimeout(r, 50));
 };
 
 const progress: [string, string][] = [];
-const notifier = await startNotifier(`test-${process.pid}`, {
+// Files left by a writer before startup must still wake the next session runtime.
+const sessionLabel = `test-${process.pid}`;
+const stateDir = join(homedir(), ".local", "state", "pi-pager", sessionLabel);
+const startupSpool = join(stateDir, `runtime-${process.pid}`, "spool");
+await mkdir(startupSpool, { recursive: true });
+await writeFile(join(startupSpool, "done-before-start.json"), JSON.stringify({ label: "startup", note: "exit 0" }));
+const notifier = await startNotifier(sessionLabel, {
   wake: (text) => got.push(text),
   progress: (label, note) => progress.push([label, note]),
 });
+await wait(400, 1);
+assert.ok(got.includes("[pager] startup: exit 0"), `pre-existing spool wake missing, got: ${JSON.stringify(got)}`);
+got.length = 0;
+const publish = async (name: string, raw: string) => {
+  const staged = join(notifier.spoolDir, `.${name}`);
+  await writeFile(staged, raw);
+  await rename(staged, join(notifier.spoolDir, name));
+};
 const base = notifier.webhook.split("/notify")[0];
 
 // webhook: good token
@@ -22,6 +37,14 @@ const res = await fetch(notifier.webhook, { method: "POST", body: "smoke test" }
 assert.equal(res.status, 200);
 await wait();
 assert.ok(got.includes("[pager] smoke test"), `webhook wake missing, got: ${JSON.stringify(got)}`);
+
+// HTTP receipt and wake callback must keep all five staggered signals, without deduping.
+got.length = 0;
+for (let i = 1; i <= 5; i++) {
+  assert.equal((await fetch(notifier.webhook, { method: "POST", body: `wake-${i}, exit=0` })).status, 200);
+  await new Promise((r) => setTimeout(r, 20));
+}
+assert.deepEqual(got, Array.from({ length: 5 }, (_, i) => `[pager] wake-${i + 1}, exit=0`));
 
 // webhook: bad token → 404, nothing injected
 const badUrl = notifier.webhook.replace(/token=./, "token=wrong");
@@ -34,13 +57,20 @@ assert.equal(get.status, 405);
 
 // spool: json payload
 got.length = 0;
-await writeFile(join(notifier.spoolDir, "done.json"), JSON.stringify({ label: "build", note: "exit 0" }));
+await publish("done.json", JSON.stringify({ label: "build", note: "exit 0" }));
 // spool: non-json filename
-await writeFile(join(notifier.spoolDir, "finished.txt"), "");
+await publish("finished.txt", "");
 await wait(5000);
 assert.ok(got.includes("[pager] build: exit 0"), `json spool missing, got: ${JSON.stringify(got)}`);
 assert.ok(got.includes("[pager] finished.txt"), `filename spool missing, got: ${JSON.stringify(got)}`);
 assert.deepEqual([...got].sort(), ["[pager] build: exit 0", "[pager] finished.txt"]); // consumed, order irrelevant
+
+// Several filesystem events for one file must not produce duplicate wakes.
+got.length = 0;
+await Promise.all(Array.from({ length: 5 }, (_, i) =>
+  publish(`done-${i}.json`, JSON.stringify({ label: `spool-${i}` }))));
+await wait(5000, 5);
+assert.deepEqual([...got].sort(), Array.from({ length: 5 }, (_, i) => `[pager] spool-${i}`));
 
 // progress endpoint: POST body → progress handler, NO wake
 progress.length = 0;
@@ -58,10 +88,17 @@ assert.deepEqual(progress, [["pr checks", "3/7 done"], ["files", "34/100"]]);
 assert.deepEqual(got, [], "progress must never wake the agent");
 
 // spool: progress*.json → progress handler, NO wake
-await writeFile(join(notifier.spoolDir, "progress-1.json"), JSON.stringify({ label: "files", note: "50/100" }));
+await publish("progress-1.json", JSON.stringify({ label: "files", note: "50/100" }));
 await wait(1500);
 assert.ok(progress.some(([l, n]) => l === "files" && n === "50/100"), "spool progress missing");
 assert.deepEqual(got, [], "spool progress must never wake the agent");
+
+// The ready-to-append tail preserves a failing job's exit code and quotes a label safely.
+if (process.platform !== "win32") {
+  const tail = makeCurlTail("O'Reilly", "http://127.0.0.1:1/notify?token=test");
+  const args = execFileSync("sh", ["-c", `curl() { printf '%s\\n' "$@"; }; false; ${tail}`], { encoding: "utf8" });
+  assert.match(args, /O'Reilly, exit=1\n$/);
+}
 
 // formatFileSignal edge cases
 assert.equal(formatFileSignal('{"label":"a"}', "x.json"), "[pager] a");
@@ -80,9 +117,10 @@ const POLL = "sleep 90; tail -4 ~/.cache/pi/proc/x.log; pgrep -f 'rclone copy' >
 assert.match(String(shouldBlockPoll(POLL, ["TPT upload"])), /wake armed/); // the exact TPT screenshot poll
 assert.equal(shouldBlockPoll(POLL, []), null); // nothing tracked → allow
 assert.equal(shouldBlockPoll("tail -4 x.log", ["a"]), null); // no sleep → allow
-assert.equal(shouldBlockPoll("nohup bash -c 'while pgrep x; do sleep 60; done; curl notify' &", ["a"]), null); // arming a watcher → allow
+assert.match(String(shouldBlockPoll("nohup bash -c 'sleep 60; curl notify' &", ["a"])), /turn-scoped background timer/);
 assert.match(String(shouldBlockPoll("sleep 30 && echo hi", ["a"])), /wake armed/); // && isn't backgrounding
 assert.equal(shouldBlockPoll("PAGER_ALLOW=1 sleep 30", ["a"]), null); // escape hatch
+assert.equal(shouldBlockPoll("PAGER_ALLOW=1 nohup bash -c 'sleep 60; curl notify' &", ["a"]), null); // verified external runner
 
 // stale restore: >24h waiting → failed; fresh waiting and finished entries untouched
 const DAY = 24 * 60 * 60 * 1000;
@@ -106,8 +144,8 @@ assert.match(wl[3], /<error>✗<\/error> deploy <dim>\(failed\)<\/dim>/);
 await notifier.close();
 
 // restart resilience: same label → same token + same preferred port → same webhook
-const reborn = await startNotifier(`test-${process.pid}`, { wake: () => {}, progress: () => {} });
+const reborn = await startNotifier(sessionLabel, { wake: () => {}, progress: () => {} });
 assert.equal(reborn.webhook, notifier.webhook, "webhook must survive restart (watchers keep working)");
 await reborn.close();
-await rm("/Users/collinpfeifer/.local/state/pi-pager/test-" + process.pid, { recursive: true, force: true }); // clean durable dir
+await rm(stateDir, { recursive: true, force: true }); // clean durable dir
 console.log("all pi-pager checks passed");
