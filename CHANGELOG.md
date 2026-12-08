@@ -11,3 +11,4 @@
 ## 1.0.1 - 2026-12-07
 
 - Drop install.sh — `pi install npm:pi-pager` is the only install path.
+- Rename the `/tasks` slash command to `/pager` (same subcommands: list, clear, done|fail).
