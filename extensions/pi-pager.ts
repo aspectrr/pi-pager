@@ -7,6 +7,10 @@
 // Plus a live "waiting on" widget (ctx.ui.setWidget); pager({label}) registers a task and
 // task_track updates/inspects it; webhook wakes auto-complete matching labels.
 //
+// pr_watch hosts one `gh event listen --follow` child per watched PR (instant review/state
+// wakes) plus a 60s poll for what GitHub doesn't push (in-thread replies), so PR-review
+// loops need no hand-wired curl/nohup watchers that die with the turn.
+//
 // Core (startNotifier/formatSignal/formatFileSignal/parseWake) has zero pi
 // imports so test.ts can run it standalone; pi glue lives in the default export.
 
@@ -14,6 +18,7 @@ import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import type { Component, TUI } from "@earendil-works/pi-tui";
+import { execFile, spawn } from "node:child_process";
 import { createServer, type RequestListener, type Server } from "node:http";
 import { randomBytes } from "node:crypto";
 import { watch } from "node:fs";
@@ -149,6 +154,111 @@ export function shouldBlockPoll(cmd: string, waitingLabels: string[]): string | 
     "Run the job with proc (if available) or an external scheduler, then END YOUR TURN. " +
     "(If this sleep is genuinely unrelated to tracked tasks, prefix the command with PAGER_ALLOW=1.)"
   );
+}
+
+// ---- PR review watch (pure core; the default export registers the pr_watch tool) ----
+
+export const WATCH_EVENTS =
+  "com.github.pull_request.review.submitted.v1,com.github.pull_request.state.changed.v1";
+export const POLL_MS = 60_000; // in-thread replies have no push event; one cheap gh call set/min
+export const RESTART_DELAY_MS = 5_000; // listener died → poll once now, respawn after this
+export const COALESCE_MS = 10_000; // min gap between wakes from one watch
+export const MAX_WATCHES = 5; // event subscriptions are account-limited; keep the footprint small
+/** Replies carrying this marker are the agent's own — the poll never counts them as news. */
+export const LOOP_MARKER = "pi:loop";
+
+export interface PrParts { owner: string; name: string; num: number; }
+
+export function parsePrUrl(url: string): PrParts | null {
+  const m = /github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/.exec(url);
+  return m ? { owner: m[1], name: m[2], num: Number.parseInt(m[3], 10) } : null;
+}
+
+/** One CloudEvent line of `gh event listen` → "review" | "state"; null for status noise. */
+export function parseWatchEvent(line: string): "review" | "state" | null {
+  try {
+    const type = (JSON.parse(line) as { type?: unknown }).type;
+    if (typeof type === "string") {
+      if (type.includes("review.submitted")) return "review";
+      if (type.includes("state.changed")) return "state";
+    }
+  } catch {}
+  return null;
+}
+
+export interface PrSnapshot {
+  state: string;
+  reviewsNewestAt: string;
+  reviewsNewestAuthor: string;
+  commentsNewestAt: string;
+  commentsNewestAuthor: string;
+  unresolvedThreads: number;
+}
+
+export interface WatchSpec { prUrl: string; label: string; lastSnapshot: PrSnapshot; }
+
+/** Newest visible item — items carrying LOOP_MARKER are the agent's own replies, not news. */
+export function visibleNewest(items: { at: string; author: string; body: string }[]): { at: string; author: string } {
+  const newest = items
+    .filter((i) => i.at && !i.body.includes(LOOP_MARKER))
+    .sort((a, b) => (a.at < b.at ? -1 : 1))
+    .at(-1);
+  return { at: newest?.at ?? "", author: newest?.author ?? "" };
+}
+
+export function diffPrSnapshot(prev: PrSnapshot, next: PrSnapshot): { changed: boolean; stop: boolean; reasons: string[] } {
+  const reasons: string[] = [];
+  if (next.state !== prev.state) reasons.push(`state ${prev.state}→${next.state}`);
+  if (next.reviewsNewestAt > prev.reviewsNewestAt) reasons.push(`new review by ${next.reviewsNewestAuthor}`);
+  if (next.commentsNewestAt > prev.commentsNewestAt) reasons.push(`new comment from ${next.commentsNewestAuthor}`);
+  if (next.unresolvedThreads !== prev.unresolvedThreads) reasons.push(`unresolved threads ${prev.unresolvedThreads}→${next.unresolvedThreads}`);
+  return { changed: reasons.length > 0, stop: next.state === "MERGED" || next.state === "CLOSED", reasons };
+}
+
+export const shouldRestartWatch = (stopped: boolean): boolean => !stopped;
+
+async function ghOut(args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile("gh", args, { encoding: "utf8", timeout: 15_000, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) reject(new Error(`gh ${args.join(" ")}: ${String(stderr || err.message).trim()}`));
+      else resolve(stdout);
+    });
+  });
+}
+
+async function ghJson(args: string[]): Promise<any> {
+  return JSON.parse(await ghOut(args));
+}
+
+/** Current PR state → snapshot. Two gh calls + one graphql call; throws gh's stderr verbatim. */
+export async function fetchSnapshot(prUrl: string, parts: PrParts): Promise<PrSnapshot> {
+  const [view, inline, gql] = await Promise.all([
+    ghJson(["pr", "view", prUrl, "--json", "state,reviews,comments"]),
+    ghJson(["api", `repos/${parts.owner}/${parts.name}/pulls/${parts.num}/comments`]),
+    ghJson(["api", "graphql", "-f",
+      "query=query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){pullRequest(number:$num){reviewThreads(first:100){nodes{isResolved}}}}}",
+      "-f", `o=${parts.owner}`, "-f", `n=${parts.name}`, "-F", `num=${parts.num}`]),
+  ]);
+  const reviews = visibleNewest((view.reviews ?? [])
+    .filter((r: any) => r.submittedAt)
+    .map((r: any) => ({ at: r.submittedAt, author: r.author?.login ?? "?", body: r.body ?? "" })));
+  // pr view comments = issue comments only; inline review comments (thread replies) need the API.
+  const comments = visibleNewest([
+    ...(view.comments ?? []).map((c: any) => ({ at: c.createdAt, author: c.author?.login ?? "?", body: c.body ?? "" })),
+    ...(Array.isArray(inline) ? inline : []).map((c: any) => ({
+      at: c.updated_at > c.created_at ? c.updated_at : c.created_at,
+      author: c.user?.login ?? "?", body: c.body ?? "",
+    })),
+  ]);
+  const nodes = gql?.data?.repository?.pullRequest?.reviewThreads?.nodes ?? [];
+  return {
+    state: String(view.state ?? "UNKNOWN"),
+    reviewsNewestAt: reviews.at,
+    reviewsNewestAuthor: reviews.author,
+    commentsNewestAt: comments.at,
+    commentsNewestAuthor: comments.author,
+    unresolvedThreads: nodes.filter((n: any) => !n.isResolved).length,
+  };
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -417,6 +527,149 @@ export default async function piPager(pi: ExtensionAPI) {
       .join("\n");
   };
 
+  // ---- hosted PR review watches (pr_watch tool) ----
+  interface Watch {
+    spec: WatchSpec;
+    child: ReturnType<typeof spawn> | null;
+    stopped: boolean;
+    timer: ReturnType<typeof setInterval> | null;
+    restartTimer: ReturnType<typeof setTimeout> | null;
+    restartFails: number;
+    lastSpawnAt: number;
+    lastWakeAt: number;
+    pollFails: number;
+  }
+  const watches = new Map<string, Watch>();
+  const watchFile = () => join(current?.durableDir ?? STATE_ROOT, "pr-watch.json");
+  const persistWatches = () => {
+    if (!current) return;
+    const specs = [...watches.values()].map((w) => w.spec);
+    if (specs.length === 0) rm(watchFile(), { force: true }).catch(() => {});
+    else writeFile(watchFile(), JSON.stringify(specs, null, 2)).catch(() => {});
+  };
+  const notifyAgent = (text: string) => {
+    // Plain text, NOT "[pager] …": pr_watch wakes must never auto-complete the tracker —
+    // the watch stays waiting until stop or merge.
+    try {
+      pi.sendUserMessage(text, { deliverAs: "followUp" });
+    } catch {}
+  };
+  const teardownWatches = () => {
+    for (const w of watches.values()) {
+      w.stopped = true;
+      if (w.timer) clearInterval(w.timer);
+      if (w.restartTimer) clearTimeout(w.restartTimer);
+      w.child?.kill();
+    }
+    watches.clear();
+  };
+  const stopWatch = (prUrl: string, note?: string) => {
+    const w = watches.get(prUrl);
+    if (!w) return;
+    w.stopped = true;
+    if (w.timer) clearInterval(w.timer);
+    if (w.restartTimer) clearTimeout(w.restartTimer);
+    w.child?.kill();
+    watches.delete(prUrl);
+    persistWatches();
+    complete(w.spec.label, 0, note ?? "watch stopped");
+  };
+  const wakeAllowed = (w: Watch) => Date.now() - w.lastWakeAt >= COALESCE_MS;
+  const pollTick = async (w: Watch) => {
+    if (w.stopped) return;
+    try {
+      const next = await fetchSnapshot(w.spec.prUrl, parsePrUrl(w.spec.prUrl)!);
+      w.pollFails = 0;
+      const { changed, stop, reasons } = diffPrSnapshot(w.spec.lastSnapshot, next);
+      if (stop) {
+        stopWatch(w.spec.prUrl, `PR ${next.state.toLowerCase()} — loop over`);
+        notifyAgent(`${w.spec.label} — ${reasons.join("; ")}. Watch complete.`);
+        return;
+      }
+      if (changed) {
+        w.spec.lastSnapshot = next;
+        persistWatches();
+        if (wakeAllowed(w)) {
+          w.lastWakeAt = Date.now();
+          const summary = reasons.join("; ");
+          notifyAgent(`${w.spec.label} — ${summary}. Fetch reviewThreads and work each unresolved finding, then end your turn.`);
+          applyProgress(w.spec.label, summary);
+        }
+      }
+    } catch (err) {
+      w.pollFails++;
+      if (w.pollFails === 3) applyProgress(w.spec.label, `poll errors: ${String((err as Error).message).slice(0, 140)}`);
+    }
+  };
+  const onEvent = async (w: Watch, line: string) => {
+    const kind = parseWatchEvent(line);
+    if (!kind || w.stopped || !wakeAllowed(w)) return;
+    w.lastWakeAt = Date.now();
+    let summary = kind === "review" ? "review submitted" : "state changed";
+    try {
+      const snap = await fetchSnapshot(w.spec.prUrl, parsePrUrl(w.spec.prUrl)!);
+      if (snap.state === "MERGED" || snap.state === "CLOSED") {
+        stopWatch(w.spec.prUrl, `PR ${snap.state.toLowerCase()} — loop over`);
+        notifyAgent(`${w.spec.label} — ${summary} to ${snap.state}. Watch complete.`);
+        return;
+      }
+      w.spec.lastSnapshot = snap;
+      persistWatches();
+      if (kind === "review" && snap.reviewsNewestAuthor) summary += ` by ${snap.reviewsNewestAuthor}`;
+      if (kind === "state") summary += ` to ${snap.state}`;
+    } catch {
+      // wake still fires without enrichment
+    }
+    notifyAgent(`${w.spec.label} — ${summary}. Fetch reviewThreads and work each unresolved finding, then end your turn.`);
+    applyProgress(w.spec.label, summary);
+  };
+  const spawnListener = (w: Watch) => {
+    if (w.stopped) return;
+    w.lastSpawnAt = Date.now();
+    const child = spawn("gh", ["event", "listen", "--resource", w.spec.prUrl, "--follow", "--event", WATCH_EVENTS], { stdio: ["ignore", "pipe", "pipe"] });
+    w.child = child;
+    let stderrTail = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      for (const line of String(chunk).split("\n")) {
+        if (line.trim()) void onEvent(w, line.trim());
+      }
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderrTail = (stderrTail + String(chunk)).slice(-1000);
+    });
+    child.on("error", () => {}); // spawn failures also surface as exit
+    child.on("exit", () => {
+      if (w.child === child) w.child = null;
+      if (!shouldRestartWatch(w.stopped)) return;
+      void pollTick(w); // gh drops events while disconnected — re-read state over the gap
+      w.restartFails = Date.now() - w.lastSpawnAt > 30_000 ? 0 : w.restartFails + 1;
+      if (w.restartFails >= 5) {
+        // Event stream won't stay up (preview not enabled, GHES, subscription cap) — degrade to poll-only.
+        applyProgress(w.spec.label, `event listener unavailable (${stderrTail.split("\n")[0].trim() || "repeated early exits"}) — polling only, ≤${POLL_MS / 1000}s latency`);
+        return;
+      }
+      w.restartTimer = setTimeout(() => {
+        w.restartTimer = null;
+        if (!w.stopped) spawnListener(w);
+      }, RESTART_DELAY_MS);
+    });
+  };
+  const armWatch = async (spec: WatchSpec, restored = false) => {
+    const parts = parsePrUrl(spec.prUrl);
+    if (!parts) throw new Error(`not a GitHub PR URL: ${spec.prUrl}`);
+    if (!restored) {
+      const snapshot = await fetchSnapshot(spec.prUrl, parts); // pre-arm changes never wake; bad auth/PR throws gh's error
+      if (snapshot.state !== "OPEN") throw new Error(`PR is ${snapshot.state} — nothing to watch`);
+      spec.lastSnapshot = snapshot;
+    }
+    const w: Watch = { spec, child: null, stopped: false, timer: null, restartTimer: null, restartFails: 0, lastSpawnAt: Date.now(), lastWakeAt: 0, pollFails: 0 };
+    watches.set(spec.prUrl, w);
+    spawnListener(w);
+    w.timer = setInterval(() => void pollTick(w), POLL_MS);
+    if (restored) void pollTick(w); // catch anything that happened while the session was down
+    return w;
+  };
+
   pi.registerCommand("pager", {
     description: "Inspect or clear the 'waiting on' tracker (/pager, /pager clear, /pager done|fail <label>)",
     getArgumentCompletions: (prefix: string) => {
@@ -518,6 +771,51 @@ export default async function piPager(pi: ExtensionAPI) {
     },
   });
 
+  pi.registerTool({
+    name: "pr_watch",
+    label: "PR Watch",
+    description:
+      "Watch a GitHub PR for reviewer activity. start: hosts a gh event listener inside this session — instant wakes on review/state events, ≤60s for in-thread replies (GitHub pushes no event for those). " +
+      "The tracker entry stays waiting until stop or merge; wakes arrive as plain messages and never auto-complete it. " +
+      "On each wake: fetch reviewThreads, reply on EVERY unresolved thread (fix + commit link, or why won't-fix), then END your turn — no polling. Full loop: pi-pr-loop skill.",
+    parameters: Type.Object({
+      action: Type.Union([Type.Literal("start"), Type.Literal("stop"), Type.Literal("list")], { description: "What to do" }),
+      prUrl: Type.Optional(Type.String({ description: "https://github.com/OWNER/REPO/pull/N" })),
+      label: Type.Optional(Type.String({ description: "Tracker label; default 'PR #N review'" })),
+    }),
+    async execute(_id, params) {
+      if (!current) throw new Error("pi-pager not started yet");
+      const { action, prUrl, label } = params;
+      if (action === "list") {
+        if (watches.size === 0) return { content: [{ type: "text", text: "no active PR watches" }], details: {} };
+        const lines = [...watches.values()].map((w) => {
+          const note = tasks.get(w.spec.label)?.note ?? "";
+          return `${w.spec.label} — ${w.spec.prUrl}${note ? ` — ${note}` : ""}`;
+        });
+        return { content: [{ type: "text", text: lines.join("\n") }], details: {} };
+      }
+      if (!prUrl) throw new Error(`pr_watch ${action} requires prUrl`);
+      if (action === "stop") {
+        if (!watches.has(prUrl)) throw new Error(`no watch for ${prUrl} (pr_watch list)`);
+        stopWatch(prUrl);
+        return { content: [{ type: "text", text: `stopped watching ${prUrl}` }], details: {} };
+      }
+      const parts = parsePrUrl(prUrl);
+      if (!parts) throw new Error(`not a GitHub PR URL: ${prUrl}`);
+      if (watches.has(prUrl)) return { content: [{ type: "text", text: `already watching ${prUrl}` }], details: {} };
+      if (watches.size >= MAX_WATCHES) throw new Error(`watch cap (${MAX_WATCHES}) reached — stop one first (pr_watch list)`);
+      const spec: WatchSpec = {
+        prUrl,
+        label: label?.trim() || `PR #${parts.num} review`,
+        lastSnapshot: { state: "", reviewsNewestAt: "", reviewsNewestAuthor: "", commentsNewestAt: "", commentsNewestAuthor: "", unresolvedThreads: -1 },
+      };
+      await armWatch(spec);
+      applyProgress(spec.label, "watching — review/state wakes instant, in-thread replies ≤60s");
+      persistWatches();
+      return { content: [{ type: "text", text: JSON.stringify({ watching: prUrl, label: spec.label, push: "instant (review/state)", poll: "≤60s (in-thread replies, threads)" }) }], details: {} };
+    },
+  });
+
   pi.on("before_agent_start", async (event) => {
     // Fallback auto-complete: wakes complete at signal time (see wake handler below); this
     // only catches wake text that reaches a run start by another route (e.g. pasted by hand).
@@ -535,6 +833,7 @@ export default async function piPager(pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     await current?.close();
     if (tick) clearInterval(tick);
+    teardownWatches(); // /reload in the same process must not leave stale listener children
     if (ctx.hasUI) {
       ui = ctx.ui;
       tick = setInterval(() => {
@@ -571,6 +870,13 @@ export default async function piPager(pi: ExtensionAPI) {
       progress: applyProgress,
     });
     persist(); // a spool wake may have completed before current was assigned
+    // Re-arm persisted PR watches; the first poll-diff catches anything missed while down.
+    try {
+      const specs = JSON.parse(await readFile(join(current.durableDir, "pr-watch.json"), "utf8")) as WatchSpec[];
+      for (const spec of specs) {
+        if (!watches.has(spec.prUrl)) void armWatch(spec, true).catch(() => {});
+      }
+    } catch {}
     render();
   });
 
@@ -579,6 +885,7 @@ export default async function piPager(pi: ExtensionAPI) {
     tick = null;
     ui = null;
     tasks.clear();
+    teardownWatches(); // specs persist in pr-watch.json — the next session re-arms them
     await current?.close();
     current = null;
   });

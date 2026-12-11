@@ -38,6 +38,16 @@ Update a running task's progress with `task_track {action:"update", label:..., n
 
 No HTTP available? Write to a hidden temp file in the current `spoolDir`, then rename to a unique `done-*.json` name; the watcher ignores hidden files and processes completed files. Fetch a new `spoolDir` after a session restart.
 
+## PR review watching
+
+Watching a GitHub PR for reviewer feedback? Use the `pr_watch` tool — the extension hosts the `gh event listen` child itself, so there is no curl to mis-wire and no nohup to die with the turn:
+
+```
+pr_watch {"action":"start","prUrl":"https://github.com/OWNER/REPO/pull/N"}
+```
+
+Review/state events wake instantly; in-thread replies ≤60s (GitHub pushes no event for those). The tracker stays waiting until `stop` or merge — wakes arrive as plain messages and never auto-complete it. On each wake: fetch reviewThreads, reply on every unresolved thread (fix + commit link, or why won't-fix) with the `<!-- pi:loop -->` marker, end turn. Full loop incl. a fallback recipe for sessions without the extension: the `pi-pr-loop` skill.
+
 ## Pitfalls
 
 - The webhook payload's label (text before the first comma) must match the tracked label — that's how auto-complete matches.
@@ -47,3 +57,5 @@ No HTTP available? Write to a hidden temp file in the current `spoolDir`, then r
 - A wake that arrives while you're mid-turn auto-completes the tracker immediately, but the message queues and only reaches you when the current turn ends — don't assume the wake is lost because it didn't interrupt you.
 - If a task finished without a wake firing (session exited, curl failed), clear the stuck entry yourself: `task_track {"action":"done","label":...}` (or `/pager clear` for the human).
 - HTTP `ok` means the webhook handler received the signal, not that the agent has already processed the queued message. If a timer's wake is missing, check its output file or runner log first.
+- Never fire the webhook curl at arm time — curl belongs to the job's exit (`code=$?;` first). An arm-time curl is a false alarm (observed in the wild on a PR watcher).
+- `gh event listen` drops events while disconnected — re-read PR state right after arming or restarting a listener (pr_watch does this for you).
