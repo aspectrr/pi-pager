@@ -4,7 +4,7 @@
   <img src="assets/demo.gif" alt="pi-pager demo: an idle pi session gets woken by a webhook the moment a background build finishes" width="100%">
 </p>
 
-**pi-pager** wakes an idle [pi](https://github.com/earendil-works/pi-coding-agent) session when an external task finishes — no polling, no timeout loops. Hand the agent a long task, end the turn, and a localhost webhook taps it on the shoulder the moment it's done, with a live **waiting on** widget spinning above the editor the whole time.
+**pi-pager** wakes an idle [pi](https://github.com/earendil-works/pi-coding-agent) session when an external task finishes — no polling, no timeout loops. Hand the agent a long task, end the turn, and a localhost webhook taps it on the shoulder the moment it's done, with a live **waiting on** widget spinning above the editor the whole time. It also hosts GitHub PR review watchers (`pr_watch`): instant wakes when a review or state change lands, so agents can iterate on reviewer feedback without hand-wiring listeners.
 
 ## Why
 
@@ -27,6 +27,20 @@ proc {"action":"start","name":"npm tests","command":"npm test > /tmp/tests.log 2
 ```
 
 If `proc` is unavailable, use an external job runner (CI, launchd, systemd). A `nohup ... &` child launched by a Pi bash tool may die when the tool or turn ends, before it can curl. When the curl fires, the session receives `[pager] npm tests, exit=0` and the widget flips to ✓. Progress can update the widget without waking the agent through `/progress`. Pi sub-agents already have their own wake mechanism.
+
+## PR review watching
+
+`pr_watch` runs the whole review loop without external processes:
+
+```
+pr_watch {"action":"start","prUrl":"https://github.com/OWNER/REPO/pull/N"}
+pr_watch {"action":"list"}
+pr_watch {"action":"stop","prUrl":…}
+```
+
+`start` snapshots the PR (pre-arm changes never wake you), spawns one supervised `gh event listen --follow` child, and polls every 60s for what GitHub doesn't push — replies inside existing review threads. Crashes respawn with backoff and a catch-up poll; specs persist in `~/.local/state/pi-pager/<session>/pr-watch.json` and re-arm after `/reload` or restart; merged/closed PRs auto-stop the watch. The tracker entry stays waiting until `stop` or merge; wakes arrive as plain messages and never auto-complete it. Replies you post with the `<!-- pi:loop -->` marker (see the `pi-pr-loop` skill) never count as news, so the loop can't wake itself.
+
+If the event stream won't stay up (preview not enabled for the account, GHES repo, subscription cap), the watch degrades to poll-only ≤60s latency and says so in the tracker note.
 
 ## Signals
 

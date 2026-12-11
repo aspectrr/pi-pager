@@ -4,7 +4,25 @@ import { execFileSync } from "node:child_process";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { formatFileSignal, fmtDuration, makeCurlTail, parseWake, restoredTask, shouldBlockPoll, startNotifier, widgetLines, type Fg } from "./extensions/pi-pager.ts";
+import {
+  LOOP_MARKER,
+  diffPrSnapshot,
+  formatFileSignal,
+  fmtDuration,
+  makeCurlTail,
+  parsePrUrl,
+  parseWake,
+  parseWatchEvent,
+  restoredTask,
+  shouldBlockPoll,
+  shouldRestartWatch,
+  startNotifier,
+  visibleNewest,
+  widgetLines,
+  type Fg,
+  type PrSnapshot,
+  type WatchSpec,
+} from "./extensions/pi-pager.ts";
 
 const got: string[] = [];
 const wait = async (ms = 3000, count = 2) => {
@@ -128,6 +146,37 @@ assert.deepEqual(restoredTask({ label: "ci", status: "waiting", startedAt: Date.
 assert.match(restoredTask({ label: "ci", status: "waiting", startedAt: Date.now() - 2 * DAY }, Date.now()).note ?? "", /stale/);
 assert.deepEqual(restoredTask({ label: "ci", status: "waiting", startedAt: Date.now() - DAY / 2 }, Date.now()).status, "waiting");
 assert.deepEqual(restoredTask({ label: "ci", status: "done", startedAt: Date.now() - 9 * DAY }, Date.now()).status, "done");
+
+// ---- pr_watch pure core ----
+assert.deepEqual(parsePrUrl("https://github.com/owner/repo/pull/42"), { owner: "owner", name: "repo", num: 42 });
+assert.deepEqual(parsePrUrl("https://github.com/o/r/pull/7#issuecomment-1"), { owner: "o", name: "r", num: 7 });
+assert.equal(parsePrUrl("https://github.com/o/r/issues/7"), null);
+assert.equal(parseWatchEvent(JSON.stringify({ type: "com.github.pull_request.review.submitted.v1", data: {} })), "review");
+assert.equal(parseWatchEvent(JSON.stringify({ type: "com.github.pull_request.state.changed.v1" })), "state");
+assert.equal(parseWatchEvent(JSON.stringify({ type: "com.github.pull_request.head.changed.v1" })), null);
+assert.equal(parseWatchEvent("Listening for events."), null);
+assert.equal(parseWatchEvent("{not json"), null);
+const snap = (over: Partial<PrSnapshot> = {}): PrSnapshot => ({
+  state: "OPEN", reviewsNewestAt: "", reviewsNewestAuthor: "", commentsNewestAt: "", commentsNewestAuthor: "", unresolvedThreads: 2, ...over,
+});
+assert.deepEqual(diffPrSnapshot(snap(), snap()), { changed: false, stop: false, reasons: [] });
+assert.match(diffPrSnapshot(snap(), snap({ reviewsNewestAt: "2026-12-12T10:00:00Z", reviewsNewestAuthor: "alice" })).reasons.join(" "), /alice/);
+assert.ok(diffPrSnapshot(snap(), snap({ commentsNewestAt: "2026-12-12T10:00:00Z", commentsNewestAuthor: "bob" })).changed);
+assert.match(diffPrSnapshot(snap({ unresolvedThreads: 3 }), snap({ unresolvedThreads: 1 })).reasons.join(" "), /3→1/);
+const mergedWatch = diffPrSnapshot(snap(), snap({ state: "MERGED" }));
+assert.ok(mergedWatch.changed && mergedWatch.stop);
+assert.equal(diffPrSnapshot(snap(), snap({ state: "CLOSED" })).stop, true);
+// the agent's own marked replies never count as news
+const newest = visibleNewest([
+  { at: "2026-01-01T00:00:00Z", author: "agent", body: `Fixed. <!-- ${LOOP_MARKER} -->` },
+  { at: "2026-01-02T00:00:00Z", author: "collin", body: "still broken" },
+]);
+assert.deepEqual(newest, { at: "2026-01-02T00:00:00Z", author: "collin" });
+assert.deepEqual(visibleNewest([]), { at: "", author: "" });
+assert.equal(shouldRestartWatch(false), true); // crashed listener → respawn with backoff
+assert.equal(shouldRestartWatch(true), false); // stopped watch → no respawn
+const watchSpec: WatchSpec = { prUrl: "https://github.com/o/r/pull/1", label: "PR #1 review", lastSnapshot: snap() };
+assert.deepEqual(JSON.parse(JSON.stringify(watchSpec)) as WatchSpec, watchSpec); // persist/restore round-trip
 
 // themed widget hierarchy: accent spinner/marks, muted header, dim durations/notes
 const fg: Fg = (role, text) => `<${role}>${text}</${role}>`;
